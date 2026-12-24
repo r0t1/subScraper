@@ -14,8 +14,10 @@ services:
       - ./recon_data:/app/recon_data
       # Optional: Mount custom wordlists for subdomain brute-forcing
       # - ./wordlists:/app/wordlists
+    mem_limit: 5g
     environment:
       - PYTHONUNBUFFERED=1
+      - GOMEMLIMIT=4GiB
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8342/login"]

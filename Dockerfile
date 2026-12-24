@@ -15,6 +15,7 @@ RUN apt-get update && apt-get install -y \
     build-essential \
     libssl-dev \
     ca-certificates \
+    dnsutils \
     unzip \
     && rm -rf /var/lib/apt/lists/*
 

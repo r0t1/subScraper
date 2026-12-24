@@ -1,0 +1,153 @@
+"""
+Custom checks layered on top of subScraper's core pipeline.
+
+Kept in its own file, separate from main.py, specifically so that `git pull`
+from upstream (The-XSS-Rat/subScraper) never conflicts with this code. main.py
+only needs a handful of connection points (see the README section of this
+fork, or FORK_NOTES.md) to call into here.
+
+Add new custom checks to this file the same way: a `run_<name>_scan()`
+function that takes (domain, config, job_domain), writes its result into the
+target's state under its own key, and returns that result dict.
+"""
+import re
+import subprocess
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional, Tuple
+
+
+# ---------------------------------------------------------------------------
+# DNS helpers (adapted from the standalone mailsec_check.py script)
+# ---------------------------------------------------------------------------
+
+def _dig(name: str, rtype: str, timeout: int = 8) -> List[str]:
+    try:
+        p = subprocess.run(
+            ["dig", "+short", name, rtype],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        out = (p.stdout or "").strip()
+        if not out:
+            return []
+        return [line.strip() for line in out.splitlines() if line.strip()]
+    except Exception:
+        return []
+
+
+def _get_txt(name: str) -> List[str]:
+    cleaned = []
+    for t in _dig(name, "TXT"):
+        if t.startswith('"') and t.endswith('"'):
+            t = t[1:-1]
+        cleaned.append(t)
+    return cleaned
+
+
+def _check_spf(domain: str) -> Tuple[str, str]:
+    txts = _get_txt(domain)
+    spfs = [t for t in txts if re.search(r"(?i)\bv=spf1\b", t)]
+    if not spfs:
+        return "fail", "No SPF record found."
+    if len(spfs) > 1:
+        return "warn", f"Multiple SPF records found ({len(spfs)})."
+    spf = spfs[0]
+    if re.search(r"(?i)\+all\b", spf):
+        return "fail", f"SPF allows all (+all). SPF: {spf}"
+    if re.search(r"(?i)~all\b", spf):
+        return "warn", f"SPF is softfail (~all). SPF: {spf}"
+    if re.search(r"(?i)-all\b", spf):
+        return "ok", f"SPF looks strict (-all). SPF: {spf}"
+    return "ok", f"SPF present. SPF: {spf}"
+
+
+def _parse_dmarc(txt: str) -> Dict[str, str]:
+    tags: Dict[str, str] = {}
+    for part in [p.strip() for p in txt.split(";") if p.strip()]:
+        if "=" in part:
+            k, v = part.split("=", 1)
+            tags[k.strip().lower()] = v.strip()
+    return tags
+
+
+def _check_dmarc(domain: str) -> Tuple[str, str]:
+    txts = _get_txt(f"_dmarc.{domain}")
+    dmarcs = [t for t in txts if re.search(r"(?i)\bv=DMARC1\b", t)]
+    if not dmarcs:
+        return "fail", "No DMARC record found."
+    d = dmarcs[0]
+    tags = _parse_dmarc(d)
+    p = tags.get("p", "").lower()
+    if p == "reject":
+        return "ok", f"DMARC strong (p=reject). DMARC: {d}"
+    if p == "quarantine":
+        return "ok", f"DMARC enforced (p=quarantine). DMARC: {d}"
+    if p == "none":
+        return "warn", f"DMARC monitoring only (p=none). DMARC: {d}"
+    return "warn", f"DMARC policy unclear. DMARC: {d}"
+
+
+def _check_dkim(domain: str, selectors: Optional[List[str]] = None) -> Tuple[str, str]:
+    if selectors is None:
+        selectors = ["default", "selector1", "selector2", "google", "s1", "s2", "dkim"]
+    for sel in selectors:
+        for t in _get_txt(f"{sel}._domainkey.{domain}"):
+            if re.search(r"(?i)\bv=DKIM1\b", t):
+                return "ok", f"DKIM found at {sel}._domainkey.{domain}"
+    return "warn", "No DKIM TXT found for common selectors (real selector unknown)."
+
+
+# ---------------------------------------------------------------------------
+# Entry point called from main.py's pipeline
+# ---------------------------------------------------------------------------
+
+def run_mailsec_scan(domain: str, config: Optional[Dict[str, Any]] = None,
+                      job_domain: Optional[str] = None) -> Dict[str, Any]:
+    """Check SPF / DMARC / DKIM / MX hygiene for a domain's mail setup.
+
+    Mail security is a property of the root domain, not of individual
+    subdomains, so (unlike cors/takeover) this runs once per target and
+    stores its result directly under tgt['mailsec'] rather than per-host.
+    """
+    import main as m  # deferred import: avoids a circular import at module load
+
+    mx = _dig(domain, "MX")
+    result: Dict[str, Any] = {
+        "scanned_at": datetime.now(timezone.utc).isoformat(),
+        "mx": {
+            "status": "ok" if mx else "fail",
+            "records": mx,
+            "message": ", ".join(mx) if mx else "No MX records found.",
+        },
+    }
+
+    if mx:
+        for key, fn in (("spf", _check_spf), ("dmarc", _check_dmarc), ("dkim", _check_dkim)):
+            status, msg = fn(domain)
+            result[key] = {"status": status, "message": msg}
+    else:
+        # No mail is sent from this domain at all; SPF/DMARC/DKIM don't apply.
+        for key in ("spf", "dmarc", "dkim"):
+            result[key] = {"status": "skipped", "message": "Skipped: no MX records (domain does not receive mail)."}
+
+    statuses = [result[k]["status"] for k in ("mx", "spf", "dmarc", "dkim")]
+    result["summary"] = {
+        "fail": statuses.count("fail"),
+        "warn": statuses.count("warn"),
+        "ok": statuses.count("ok"),
+    }
+
+    state = m.load_state(domain)
+    tgt = m.ensure_target_state(state, domain)
+    tgt["mailsec"] = result
+    m.save_state(state)
+
+    if job_domain:
+        m.job_log_append(
+            job_domain,
+            f"Mail security: MX={result['mx']['status']} SPF={result['spf']['status']} "
+            f"DMARC={result['dmarc']['status']} DKIM={result['dkim']['status']}",
+            "mailsec",
+        )
+    return result
