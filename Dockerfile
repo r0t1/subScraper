@@ -100,6 +100,7 @@ RUN pip install --no-cache-dir -r /app/requirements.txt
 
 # Copy application files
 COPY main.py /app/
+COPY custom_checks.py /app/
 COPY README.md /app/
 # Nuclei templates bundled with this repo - run alongside the official set
 COPY nuclei-templates/ /app/nuclei-templates/
