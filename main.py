@@ -28,6 +28,7 @@ import platform
 import re
 import secrets
 import shlex
+import custom_checks
 import shutil
 import sqlite3
 import ssl
