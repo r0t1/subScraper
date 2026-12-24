@@ -151,3 +151,17 @@ def run_mailsec_scan(domain: str, config: Optional[Dict[str, Any]] = None,
             "mailsec",
         )
     return result
+
+
+def summarize_mailsec(mailsec):
+    """Compact mail-security view for the Overview/API payloads."""
+    if not isinstance(mailsec, dict):
+        return None
+    return {
+        "scanned_at": mailsec.get("scanned_at"),
+        "mx": mailsec.get("mx", {}),
+        "spf": mailsec.get("spf", {}),
+        "dmarc": mailsec.get("dmarc", {}),
+        "dkim": mailsec.get("dkim", {}),
+        "summary": mailsec.get("summary", {}),
+    }

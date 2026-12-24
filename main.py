@@ -9467,6 +9467,11 @@ button:hover { background:#1d4ed8; }
           <div id="overview-cors-findings"></div>
         </div>
         <div class="card" style="margin: 24px 0;">
+          <h3>Mail Security (SPF/DMARC/DKIM)</h3>
+          <p class="muted">SPF, DMARC and DKIM hygiene for each domain's mail setup, checked once per target.</p>
+          <div id="overview-mailsec-findings"></div>
+        </div>
+        <div class="card" style="margin: 24px 0;">
           <h3>Recent Targets</h3>
           <p class="muted">Quick overview of all tracked domains</p>
           <div id="overview-targets-list"></div>
@@ -11439,6 +11444,54 @@ function renderCorsOverview(targets) {
   `;
 }
 
+function renderMailsecOverview(targets) {
+  const container = document.getElementById('overview-mailsec-findings');
+  if (!container) return;
+  const rows = [];
+
+  Object.entries(targets || {}).forEach(([domain, info]) => {
+    const ms = info && info.mailsec;
+    if (!ms) return;
+    rows.push({
+      domain,
+      mx: (ms.mx || {}).status || 'skipped',
+      spf: (ms.spf || {}).status || 'skipped',
+      dmarc: (ms.dmarc || {}).status || 'skipped',
+      dkim: (ms.dkim || {}).status || 'skipped',
+    });
+  });
+
+  if (!rows.length) {
+    container.innerHTML = '<div class="section-placeholder">No mail security results yet. The check runs once per domain - enable it under Settings if it is off.</div>';
+    return;
+  }
+
+  const badge = (status) => {
+    const cls = status === 'ok' ? 'tag sev-low' : status === 'warn' ? 'tag sev-medium' : status === 'fail' ? 'tag sev-high' : 'badge';
+    return `<span class="${cls}">${escapeHtml(status)}</span>`;
+  };
+
+  rows.sort((a, b) => a.domain.localeCompare(b.domain));
+
+  container.innerHTML = `
+    <div class="table-wrapper">
+      <table class="targets-table">
+        <thead><tr><th>Domain</th><th>MX</th><th>SPF</th><th>DMARC</th><th>DKIM</th></tr></thead>
+        <tbody>
+          ${rows.map(r => `
+            <tr>
+              <td>${escapeHtml(r.domain)}</td>
+              <td>${badge(r.mx)}</td>
+              <td>${badge(r.spf)}</td>
+              <td>${badge(r.dmarc)}</td>
+              <td>${badge(r.dkim)}</td>
+            </tr>`).join('')}
+        </tbody>
+      </table>
+    </div>
+  `;
+}
+
 function renderTakeoverOverview(targets) {
   const container = document.getElementById('overview-takeover-findings');
   if (!container) return;
@@ -13209,6 +13262,7 @@ function attachOverviewFilterListeners() {
     renderJsFindingsOverview(latestTargetsData);
     renderTakeoverOverview(latestTargetsData);
     renderCorsOverview(latestTargetsData);
+    renderMailsecOverview(latestTargetsData);
   };
   
   if (domainSearch) {
@@ -14635,6 +14689,7 @@ async function fetchState() {
     renderJsFindingsOverview(data.targets || {});
     renderTakeoverOverview(data.targets || {});
     renderCorsOverview(data.targets || {});
+    renderMailsecOverview(data.targets || {});
     renderTargets(data.targets || {});
     renderSettings(data.config || {}, data.tools || {});
     renderWorkers(data.workers || {});
@@ -16613,6 +16668,7 @@ def build_state_payload_summary() -> Dict[str, Any]:
                 "js_scan": summarize_js_scan(extra.get("js_scan")),
                 "takeover": summarize_takeover(extra.get("takeover")),
                 "cors": summarize_cors(extra.get("cors")),
+                "mailsec": custom_checks.summarize_mailsec(extra.get("mailsec")),
             }
             subdomains = {}
             subdomain_count = 0
@@ -16727,6 +16783,7 @@ def build_state_payload_summary() -> Dict[str, Any]:
                 "js_scan": summarize_js_scan(state_data.get("js_scan")),
                 "takeover": summarize_takeover(state_data.get("takeover")),
                 "cors": summarize_cors(state_data.get("cors")),
+                "mailsec": custom_checks.summarize_mailsec(state_data.get("mailsec")),
             }
     
     # Get last updated time
