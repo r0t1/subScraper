@@ -7819,10 +7819,12 @@ def nuclei_scan(subs_file: Path, domain: str, config: Optional[Dict[str, Any]] =
     if not ensure_tool_installed("nuclei"):
         return None
     out_json = DATA_DIR / f"nuclei_{domain}{out_suffix}.json"
+    live_json = DATA_DIR / f"nuclei_{domain}{out_suffix}_live.jsonl"
     cmd = [
         TOOLS["nuclei"],
         "-l", str(subs_file),
         "-jsonl",
+        "-o", str(live_json),
     ]
     cmd.extend(nuclei_template_args(config, job_domain))
     context = {
