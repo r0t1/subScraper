@@ -357,7 +357,7 @@ COMPLETED_JOBS: Dict[str, Dict[str, Any]] = {}  # Store completed job reports
 MAX_COMPLETED_JOBS_PER_DOMAIN = 10  # Keep last N completed jobs per domain
 MAX_COMPLETED_JOB_LOG_LINES = 50  # Log tail kept per finished job (full log is in the history table)
 JOB_LOCK = threading.Lock()
-PIPELINE_STEPS = ["amass", "subfinder", "assetfinder", "findomain", "sublist3r", "crtsh", "github-subdomains", "dnsx", "httpx", "screenshots", "nuclei", "jsscan", "takeover", "cors", "nikto"]
+PIPELINE_STEPS = ["amass", "subfinder", "assetfinder", "findomain", "sublist3r", "crtsh", "github-subdomains", "dnsx", "httpx", "screenshots", "nuclei", "jsscan", "takeover", "cors", "mailsec", "nikto"]
 
 # Global rate limiter
 RATE_LIMIT_LOCK = threading.Lock()
@@ -1821,6 +1821,7 @@ def default_config() -> Dict[str, Any]:
         "enable_js_scan": True,
         "enable_takeover_scan": True,
         "enable_cors_scan": True,
+        "enable_mailsec_scan": True,
         "nikto_host_timeout": 120,
         "nikto_request_timeout": 10,
         "nikto_max_hosts": 200,
@@ -7301,6 +7302,33 @@ def run_downstream_pipeline(
         state = load_state(domain)
         flags = ensure_target_state(state, domain)["flags"]
         flags["cors_done"] = True
+        save_state(state)
+
+    # ---------- Mail security (SPF/DMARC/DKIM/MX) ----------
+    if not config.get("enable_mailsec_scan", True):
+        update_step("mailsec", status="skipped", message="Mail security scan disabled in settings.", progress=0)
+        state = load_state(domain)
+        flags = ensure_target_state(state, domain)["flags"]
+        flags["mailsec_done"] = True
+        save_state(state)
+    elif flags.get("mailsec_done"):
+        update_step("mailsec", status="skipped", message="Mail security scan already completed for this target.", progress=0)
+    else:
+        update_step("mailsec", status="running", message="Checking SPF/DMARC/DKIM/MX\u2026", progress=40)
+        try:
+            mailsec = custom_checks.run_mailsec_scan(domain, config, job_domain=job_domain)
+            update_step(
+                "mailsec", status="completed",
+                message=(f"MX={mailsec['mx']['status']} SPF={mailsec['spf']['status']} "
+                         f"DMARC={mailsec['dmarc']['status']} DKIM={mailsec['dkim']['status']}"),
+                progress=100,
+            )
+        except Exception as exc:
+            log(f"Mail security scan failed for {domain}: {exc}")
+            update_step("mailsec", status="error", message=f"Mail security scan failed: {exc}", progress=100)
+        state = load_state(domain)
+        flags = ensure_target_state(state, domain)["flags"]
+        flags["mailsec_done"] = True
         save_state(state)
 
     # ---------- nikto ----------
