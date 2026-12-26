@@ -20,20 +20,28 @@ from typing import Any, Dict, List, Optional, Tuple
 # DNS helpers (adapted from the standalone mailsec_check.py script)
 # ---------------------------------------------------------------------------
 
-def _dig(name: str, rtype: str, timeout: int = 8) -> List[str]:
-    try:
-        p = subprocess.run(
-            ["dig", "+short", name, rtype],
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-        )
-        out = (p.stdout or "").strip()
-        if not out:
-            return []
-        return [line.strip() for line in out.splitlines() if line.strip()]
-    except Exception:
-        return []
+def _dig(name: str, rtype: str, timeout: int = 12, retries: int = 1) -> List[str]:
+    """Runs `dig +short <name> <rtype>`, retrying once on timeout/error before
+    giving up. A plain 8s single-shot call was mistaking a busy moment (e.g.
+    httpx and nuclei hammering the network concurrently) for "no such record",
+    which produced false MX/SPF/DMARC/DKIM failures."""
+    for attempt in range(retries + 1):
+        try:
+            p = subprocess.run(
+                ["dig", "+short", name, rtype],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+            if p.returncode != 0:
+                continue
+            out = (p.stdout or "").strip()
+            if not out:
+                return []
+            return [line.strip() for line in out.splitlines() if line.strip()]
+        except Exception:
+            continue
+    return []
 
 
 def _get_txt(name: str) -> List[str]:
@@ -113,6 +121,14 @@ def run_mailsec_scan(domain: str, config: Optional[Dict[str, Any]] = None,
     import main as m  # deferred import: avoids a circular import at module load
 
     mx = _dig(domain, "MX")
+    if not mx and job_domain:
+        m.job_log_append(
+            job_domain,
+            f"Mail security: no MX records found for {domain} after retries. "
+            f"If that looks wrong, re-check manually: dig +short {domain} MX",
+            "mailsec",
+        )
+
     result: Dict[str, Any] = {
         "scanned_at": datetime.now(timezone.utc).isoformat(),
         "mx": {
