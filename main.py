@@ -16838,6 +16838,7 @@ def build_state_payload_summary() -> Dict[str, Any]:
                 "takeover": summarize_takeover(extra.get("takeover")),
                 "cors": summarize_cors(extra.get("cors")),
                 "mailsec": custom_checks.summarize_mailsec(extra.get("mailsec")),
+                "mailsec_subdomains": custom_checks.summarize_mailsec_subdomains(extra.get("mailsec_subdomains")),
             }
             subdomains = {}
             subdomain_count = 0
@@ -16953,6 +16954,7 @@ def build_state_payload_summary() -> Dict[str, Any]:
                 "takeover": summarize_takeover(state_data.get("takeover")),
                 "cors": summarize_cors(state_data.get("cors")),
                 "mailsec": custom_checks.summarize_mailsec(state_data.get("mailsec")),
+                "mailsec_subdomains": custom_checks.summarize_mailsec_subdomains(state_data.get("mailsec_subdomains")),
             }
     
     # Get last updated time

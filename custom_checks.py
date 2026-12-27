@@ -201,6 +201,21 @@ def summarize_mailsec(mailsec):
     }
 
 
+def summarize_mailsec_subdomains(mailsec_subdomains):
+    """Compact view of the per-subdomain mail-security results for the
+    Overview/API payloads. 'results' only ever holds hosts that already have
+    their own MX record (see run_subdomain_mailsec_scan), so it stays small
+    enough to pass through as-is rather than truncating like summarize_cors."""
+    if not isinstance(mailsec_subdomains, dict):
+        return None
+    return {
+        "scanned_at": mailsec_subdomains.get("scanned_at"),
+        "truncated": mailsec_subdomains.get("truncated", False),
+        "summary": mailsec_subdomains.get("summary", {}),
+        "results": mailsec_subdomains.get("results", {}),
+    }
+
+
 
 # ---------------------------------------------------------------------------
 # Subdomain-level mail security: MX/SPF/DMARC are NOT inherited from the
