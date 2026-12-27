@@ -20,7 +20,7 @@ from typing import Any, Dict, List, Optional, Tuple
 # DNS helpers (adapted from the standalone mailsec_check.py script)
 # ---------------------------------------------------------------------------
 
-def _dig(name: str, rtype: str, timeout: int = 12, retries: int = 2) -> List[str]:
+def _dig(name: str, rtype: str, timeout: int = 12, retries: int = 4) -> List[str]:
     """Runs `dig +short <name> <rtype>`, retrying once on timeout/error before
     giving up. A plain 8s single-shot call was mistaking a busy moment (e.g.
     httpx and nuclei hammering the network concurrently) for "no such record",
@@ -42,7 +42,7 @@ def _dig(name: str, rtype: str, timeout: int = 12, retries: int = 2) -> List[str
                 with open("/app/recon_data/dig_debug.log", "a") as dbg:
                     dbg.write(f"{__import__('datetime').datetime.now()} EMPTY-RETRYING name={name!r} rtype={rtype!r} attempt={attempt} rc={p.returncode}\n")
                 if attempt < retries:
-                    __import__("time").sleep(0.7)
+                    __import__("time").sleep(0.5 * (attempt + 1))
                 continue
             return [line.strip() for line in out.splitlines() if line.strip()]
         except Exception as e:
