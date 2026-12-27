@@ -114,6 +114,43 @@ def _check_dmarc(domain: str) -> Tuple[str, str]:
     return "warn", f"DMARC policy unclear. DMARC: {d}"
 
 
+def _get_dmarc_tags(domain: str) -> Optional[Dict[str, str]]:
+    """Returns the parsed tags of domain's own _dmarc.<domain> TXT record, or
+    None if it doesn't have one of its own. Used to work out what a
+    subdomain inherits: per RFC 7489, a domain's 'sp=' tag (or 'p=' if 'sp='
+    is absent) applies to any subdomain that has no DMARC record of its
+    own - unlike MX/SPF/DKIM, which are never inherited at all."""
+    txts = _get_txt(f"_dmarc.{domain}")
+    dmarcs = [t for t in txts if re.search(r"(?i)\bv=DMARC1\b", t)]
+    if not dmarcs:
+        return None
+    return _parse_dmarc(dmarcs[0])
+
+
+def _effective_subdomain_dmarc(host: str, parent_tags: Optional[Dict[str, str]]) -> Tuple[str, str]:
+    """DMARC check for a subdomain, accounting for inheritance of the parent
+    domain's 'sp=' (or 'p=' when 'sp=' is absent) when the subdomain has no
+    DMARC record of its own."""
+    status, message = _check_dmarc(host)
+    if status != "fail" or not parent_tags:
+        # Either the host has its own DMARC record, or we don't know the
+        # parent's policy (e.g. the parent itself has no DMARC record).
+        return status, message
+    sp = parent_tags.get("sp", "").strip()
+    p = parent_tags.get("p", "").strip()
+    effective = (sp or p).lower()
+    if not effective:
+        return status, message
+    tag_used = "sp" if sp else "p"
+    if effective == "reject":
+        return "ok", f"No DMARC record of its own, but inherits the parent domain's {tag_used}={effective} policy (strong)."
+    if effective == "quarantine":
+        return "ok", f"No DMARC record of its own, but inherits the parent domain's {tag_used}={effective} policy (enforced)."
+    if effective == "none":
+        return "warn", f"No DMARC record of its own; inherits the parent domain's {tag_used}={effective} policy (monitoring only)."
+    return "warn", f"No DMARC record of its own; inherited policy unclear ({tag_used}={effective})."
+
+
 def _check_dkim(domain: str, selectors: Optional[List[str]] = None) -> Tuple[str, str]:
     if selectors is None:
         selectors = ["default", "selector1", "selector2", "google", "s1", "s2", "dkim"]
@@ -160,6 +197,15 @@ def run_mailsec_scan(domain: str, config: Optional[Dict[str, Any]] = None,
         for key, fn in (("spf", _check_spf), ("dmarc", _check_dmarc), ("dkim", _check_dkim)):
             status, msg = fn(domain)
             result[key] = {"status": status, "message": msg}
+        dmarc_tags = _get_dmarc_tags(domain)
+        if dmarc_tags:
+            sp = dmarc_tags.get("sp", "").strip()
+            p = dmarc_tags.get("p", "").strip()
+            result["dmarc"]["sp"] = sp or None
+            if sp and sp.lower() != p.lower():
+                result["dmarc"]["message"] += (
+                    f" Subdomain policy (sp={sp}) differs from the domain's own policy (p={p})."
+                )
     else:
         # No mail is sent from this domain at all; SPF/DMARC/DKIM don't apply.
         for key in ("spf", "dmarc", "dkim"):
@@ -241,6 +287,10 @@ def run_subdomain_mailsec_scan(domain: str, config: Optional[Dict[str, Any]] = N
     candidates = sorted(submap.keys())[:max_hosts]
     truncated = len(submap) > max_hosts
 
+    # Needed to work out what a subdomain with no DMARC record of its own
+    # inherits from the parent (RFC 7489: sp=, falling back to p=).
+    parent_dmarc_tags = _get_dmarc_tags(domain)
+
     if job_domain:
         m.job_log_append(
             job_domain,
@@ -261,7 +311,7 @@ def run_subdomain_mailsec_scan(domain: str, config: Optional[Dict[str, Any]] = N
             continue
         hosts_with_mx += 1
         spf_status, spf_message = _check_spf(host)
-        dmarc_status, dmarc_message = _check_dmarc(host)
+        dmarc_status, dmarc_message = _effective_subdomain_dmarc(host, parent_dmarc_tags)
         dkim_status, dkim_message = _check_dkim(host)
         results[host] = {
             "mx": {"status": "ok", "records": mx, "message": ", ".join(mx)},
