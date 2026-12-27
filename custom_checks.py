@@ -189,3 +189,85 @@ def summarize_mailsec(mailsec):
         "dkim": mailsec.get("dkim", {}),
         "summary": mailsec.get("summary", {}),
     }
+
+
+
+# ---------------------------------------------------------------------------
+# Subdomain-level mail security: MX/SPF/DMARC are NOT inherited from the
+# parent domain (only DMARC's "sp=" tag carries any inheritance, and only for
+# subdomains without their own _dmarc record). A subdomain that publishes its
+# own MX but has no SPF/DKIM of its own can be spoofed even when the root
+# domain is fully protected.
+# ---------------------------------------------------------------------------
+
+def run_subdomain_mailsec_scan(domain: str, config: Optional[Dict[str, Any]] = None,
+                                job_domain: Optional[str] = None, max_hosts: int = 50) -> Dict[str, Any]:
+    """For each discovered subdomain that publishes its own MX records, run the
+    same SPF/DMARC/DKIM hygiene check used for the root domain. Stores a
+    per-host result under tgt['subdomains'][host]['mailsec'] (same pattern as
+    the CORS/takeover scans) plus an aggregate summary under
+    tgt['mailsec_subdomains']."""
+    import main as m  # deferred import: avoids a circular import at module load
+
+    state = m.load_state(domain)
+    tgt = m.ensure_target_state(state, domain)
+    submap = tgt.get("subdomains", {})
+
+    candidates = sorted(submap.keys())[:max_hosts]
+    truncated = len(submap) > max_hosts
+
+    if job_domain:
+        m.job_log_append(
+            job_domain,
+            f"Mail security: checking {len(candidates)} subdomain(s) for their own MX records.",
+            "mailsec",
+        )
+
+    results: Dict[str, Any] = {}
+    hosts_with_mx = 0
+    for host in candidates:
+        mx = _dig(host, "MX")
+        if not mx:
+            continue
+        hosts_with_mx += 1
+        spf_status, spf_message = _check_spf(host)
+        dmarc_status, dmarc_message = _check_dmarc(host)
+        dkim_status, dkim_message = _check_dkim(host)
+        results[host] = {
+            "mx": {"status": "ok", "records": mx, "message": ", ".join(mx)},
+            "spf": {"status": spf_status, "message": spf_message},
+            "dmarc": {"status": dmarc_status, "message": dmarc_message},
+            "dkim": {"status": dkim_status, "message": dkim_message},
+        }
+
+    hosts_with_issues = sum(
+        1 for r in results.values()
+        if r["spf"]["status"] == "fail" or r["dmarc"]["status"] == "fail"
+    )
+
+    subdomain_mailsec = {
+        "scanned_at": datetime.now(timezone.utc).isoformat(),
+        "truncated": truncated,
+        "results": results,
+        "summary": {
+            "hosts_checked": len(candidates),
+            "hosts_with_mx": hosts_with_mx,
+            "hosts_with_issues": hosts_with_issues,
+        },
+    }
+
+    state = m.load_state(domain)
+    tgt = m.ensure_target_state(state, domain)
+    tgt["mailsec_subdomains"] = subdomain_mailsec
+    submap = tgt.get("subdomains", {})
+    for host, entry in submap.items():
+        if not isinstance(entry, dict):
+            continue
+        r = results.get(host)
+        if r:
+            entry["mailsec"] = r
+        elif "mailsec" in entry:
+            entry.pop("mailsec", None)
+    m.save_state(state)
+
+    return subdomain_mailsec

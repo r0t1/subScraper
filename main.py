@@ -7326,6 +7326,18 @@ def run_downstream_pipeline(
         except Exception as exc:
             log(f"Mail security scan failed for {domain}: {exc}")
             update_step("mailsec", status="error", message=f"Mail security scan failed: {exc}", progress=100)
+        try:
+            sub_mailsec = custom_checks.run_subdomain_mailsec_scan(domain, config, job_domain=job_domain)
+            hosts_with_mx = sub_mailsec.get("summary", {}).get("hosts_with_mx", 0)
+            hosts_with_issues = sub_mailsec.get("summary", {}).get("hosts_with_issues", 0)
+            job_log_append(
+                job_domain,
+                f"Mail security (subdomains): {hosts_with_mx} subdomain(s) publish their own MX; "
+                f"{hosts_with_issues} of those have SPF/DMARC gaps of their own.",
+                "mailsec",
+            )
+        except Exception as exc:
+            log(f"Subdomain mail security scan failed for {domain}: {exc}")
         state = load_state(domain)
         flags = ensure_target_state(state, domain)["flags"]
         flags["mailsec_done"] = True
