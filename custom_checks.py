@@ -20,7 +20,7 @@ from typing import Any, Dict, List, Optional, Tuple
 # DNS helpers (adapted from the standalone mailsec_check.py script)
 # ---------------------------------------------------------------------------
 
-def _dig(name: str, rtype: str, timeout: int = 12, retries: int = 4) -> List[str]:
+def _dig(name: str, rtype: str, timeout: int = 12, retries: int = 4, backoff: bool = True) -> List[str]:
     """Runs `dig +short <name> <rtype>`, retrying once on timeout/error before
     giving up. A plain 8s single-shot call was mistaking a busy moment (e.g.
     httpx and nuclei hammering the network concurrently) for "no such record",
@@ -28,11 +28,21 @@ def _dig(name: str, rtype: str, timeout: int = 12, retries: int = 4) -> List[str
     for attempt in range(retries + 1):
         try:
             p = subprocess.run(
-                ["dig", "+short", name, rtype],
+                ["dig", "@1.1.1.1", "+short", name, rtype],
                 capture_output=True,
                 text=True,
                 timeout=timeout,
             )
+            if p.returncode != 0 or not (p.stdout or "").strip():
+                # Fall back to the container's own resolver if the direct query
+                # to the public resolver didn't come back clean (e.g. outbound
+                # UDP/53 blocked in this environment).
+                p = subprocess.run(
+                    ["dig", "+short", name, rtype],
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                )
             if p.returncode != 0:
                 with open("/app/recon_data/dig_debug.log", "a") as dbg:
                     dbg.write(f"{__import__('datetime').datetime.now()} RC!=0 name={name} rtype={rtype} attempt={attempt} rc={p.returncode} stderr={p.stderr!r}\n")
@@ -41,7 +51,7 @@ def _dig(name: str, rtype: str, timeout: int = 12, retries: int = 4) -> List[str
             if not out:
                 with open("/app/recon_data/dig_debug.log", "a") as dbg:
                     dbg.write(f"{__import__('datetime').datetime.now()} EMPTY-RETRYING name={name!r} rtype={rtype!r} attempt={attempt} rc={p.returncode}\n")
-                if attempt < retries:
+                if attempt < retries and backoff:
                     __import__("time").sleep(0.5 * (attempt + 1))
                 continue
             return [line.strip() for line in out.splitlines() if line.strip()]
@@ -226,7 +236,12 @@ def run_subdomain_mailsec_scan(domain: str, config: Optional[Dict[str, Any]] = N
     results: Dict[str, Any] = {}
     hosts_with_mx = 0
     for host in candidates:
-        mx = _dig(host, "MX")
+        # Most subdomains legitimately have no MX of their own - a single fast
+        # lookup (no retry/backoff) is enough here; the slow full-retry path is
+        # reserved for the root domain and for the SPF/DMARC/DKIM checks below,
+        # which only run for the much smaller set of subdomains confirmed to
+        # actually receive mail.
+        mx = _dig(host, "MX", retries=0, backoff=False)
         if not mx:
             continue
         hosts_with_mx += 1
