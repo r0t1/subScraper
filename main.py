@@ -14218,6 +14218,56 @@ async function renderReportDetail(domain) {
       <p class="muted">Loading command history…</p>
     </div>
   `;
+
+  const whoisPortfolio = info.whois_portfolio || null;
+  const whoisDomainsInput = (whoisPortfolio && whoisPortfolio.domains_input) || '';
+  const whoisResults = (whoisPortfolio && whoisPortfolio.results) || {};
+  const whoisRows = Object.entries(whoisResults).map(([d, r]) => ({ domain: d, ...(r || {}) }));
+  whoisRows.sort((a, b) => {
+    const order = { expired: 0, warning: 1, unknown: 2, unregistered: 2, ok: 3 };
+    return (order[a.status] ?? 2) - (order[b.status] ?? 2) || a.domain.localeCompare(b.domain);
+  });
+  const whoisCheckedAt = whoisPortfolio && whoisPortfolio.checked_at
+    ? new Date(whoisPortfolio.checked_at).toLocaleString()
+    : null;
+  const whoisBadgeClass = (status) => status === 'ok' ? 'mailsec-ok'
+    : status === 'warning' ? 'mailsec-warn'
+    : status === 'expired' ? 'mailsec-fail'
+    : 'mailsec-skip';
+  const whoisTableRows = whoisRows.map(r => `
+    <tr>
+      <td>${escapeHtml(r.domain)}</td>
+      <td>${escapeHtml(r.creation_date || '—')}</td>
+      <td>${escapeHtml(r.registrant_name || '—')}</td>
+      <td>${escapeHtml(r.registrant_email || '—')}</td>
+      <td>
+        <span class="mailsec-badge ${whoisBadgeClass(r.status)}">${escapeHtml(r.expiry_date || r.status || 'unknown')}</span>
+        ${r.error ? `<div class="mailsec-detail">${escapeHtml(r.error)}</div>` : ''}
+      </td>
+    </tr>`).join('');
+  const whoisBody = `
+    <p class="muted">Paste related domains this company owns (other TLDs/ccTLDs, lookalikes, etc.) to check their WHOIS registration and expiry status. One per line or comma-separated.</p>
+    <textarea id="whois-portfolio-input" rows="4" style="width:100%; font-family:monospace; background:var(--bg-alt,#0f172a); color:inherit; border:1px solid var(--border,#334155); border-radius:6px; padding:8px;" placeholder="example.cl&#10;example.cy&#10;example.de">${escapeHtml(whoisDomainsInput)}</textarea>
+    <div style="margin:10px 0; display:flex; align-items:center; gap:10px;">
+      <button class="btn secondary small" data-whois-check-btn data-domain="${escapeHtml(domain)}">Check WHOIS</button>
+      ${whoisCheckedAt ? `<span class="muted">Last checked: ${escapeHtml(whoisCheckedAt)}</span>` : ''}
+    </div>
+    ${whoisRows.length ? `
+    <div class="table-wrapper">
+      <table class="targets-table">
+        <thead><tr><th>Domain Name</th><th>Creation Date</th><th>Registrant Name</th><th>Registrant Email</th><th>Expiry Date</th></tr></thead>
+        <tbody>${whoisTableRows}</tbody>
+      </table>
+    </div>
+    <p class="muted" style="margin-top:8px;">
+      <span class="mailsec-badge mailsec-ok">ok</span> &gt; 6 months &middot;
+      <span class="mailsec-badge mailsec-warn">warn</span> expires within 6 months &middot;
+      <span class="mailsec-badge mailsec-fail">fail</span> expired &middot;
+      <span class="mailsec-badge mailsec-skip">skip</span> unknown/unregistered
+    </p>
+    ` : '<p class="muted">No WHOIS check run yet for this target.</p>'}
+  `;
+
   detail.innerHTML = `
     <div class="report-header">
       <div>
@@ -14239,6 +14289,7 @@ async function renderReportDetail(domain) {
     ${renderCollapsibleSection('jsscan', jsScanTitle, jsScanBody, jsSecrets.length > 0)}
     ${currentUserIsAdmin ? renderCollapsibleSection('nikto', niktoTitle, niktoContent, false) : ''}
     ${renderCollapsibleSection('commands', 'Command History', commandsBody, false)}
+    ${renderCollapsibleSection('whois-portfolio', 'Domain Portfolio (WHOIS)', whoisBody, whoisRows.length > 0)}
   `;
   makeSortable(detail.querySelector('#subdomains-table'));
   if (currentUserIsAdmin) {
@@ -14294,6 +14345,38 @@ async function renderReportDetail(domain) {
       } catch (err) {
         jsScanBtn.textContent = 'Error';
         setTimeout(() => { jsScanBtn.textContent = orig; jsScanBtn.disabled = false; }, 4000);
+      }
+    });
+  }
+  const whoisCheckBtn = detail.querySelector('[data-whois-check-btn]');
+  if (whoisCheckBtn) {
+    whoisCheckBtn.addEventListener('click', async () => {
+      const textarea = detail.querySelector('#whois-portfolio-input');
+      const domainsText = textarea ? textarea.value : '';
+      if (!domainsText.trim()) {
+        alert('Paste at least one domain to check.');
+        return;
+      }
+      whoisCheckBtn.disabled = true;
+      const orig = whoisCheckBtn.textContent;
+      whoisCheckBtn.textContent = 'Checking…';
+      try {
+        const resp = await fetch('/api/domain/whois-portfolio', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ domain: whoisCheckBtn.getAttribute('data-domain'), domains: domainsText }),
+        });
+        const data = await resp.json();
+        if (data.success) {
+          whoisCheckBtn.textContent = 'Checking…';
+          setTimeout(() => { renderReportDetail(domain); }, 4000);
+        } else {
+          whoisCheckBtn.textContent = data.message || 'Failed';
+          setTimeout(() => { whoisCheckBtn.textContent = orig; whoisCheckBtn.disabled = false; }, 4000);
+        }
+      } catch (err) {
+        whoisCheckBtn.textContent = 'Error';
+        setTimeout(() => { whoisCheckBtn.textContent = orig; whoisCheckBtn.disabled = false; }, 4000);
       }
     });
   }
@@ -21212,6 +21295,31 @@ form.addEventListener('submit', async (e) => {
 
             threading.Thread(target=_js_scan_async, name=f"jsscan-{domain}", daemon=True).start()
             self._send_json({"success": True, "message": f"JS scan started for {domain}. Refresh in a moment."})
+            return
+
+        if self.path == "/api/domain/whois-portfolio":
+            domain = (payload.get("domain") or "").strip().lower()
+            domains_text = payload.get("domains") or payload.get("domains_text") or ""
+            if not domain:
+                self._send_json({"success": False, "message": "Domain is required."}, status=HTTPStatus.BAD_REQUEST)
+                return
+            state = load_state()
+            if domain not in state.get("targets", {}):
+                self._send_json({"success": False, "message": "Domain not found."}, status=HTTPStatus.NOT_FOUND)
+                return
+            if not domains_text.strip():
+                self._send_json({"success": False, "message": "Please paste at least one domain to check."}, status=HTTPStatus.BAD_REQUEST)
+                return
+            cfg = get_config()
+
+            def _whois_portfolio_async() -> None:
+                try:
+                    custom_checks.run_whois_portfolio_scan(domain, domains_text, cfg, job_domain=None)
+                except Exception as exc:
+                    log(f"WHOIS portfolio scan failed for {domain}: {exc}")
+
+            threading.Thread(target=_whois_portfolio_async, name=f"whois-{domain}", daemon=True).start()
+            self._send_json({"success": True, "message": f"WHOIS check started for {domain}. Refresh in a moment."})
             return
 
         if self.path == "/api/monitors":

@@ -351,3 +351,240 @@ def run_subdomain_mailsec_scan(domain: str, config: Optional[Dict[str, Any]] = N
     m.save_state(state)
 
     return subdomain_mailsec
+
+
+# ---------------------------------------------------------------------------
+# Domain portfolio (WHOIS): on-demand check of a user-supplied list of
+# related domains (other TLDs/ccTLDs, lookalikes, etc. the same company
+# owns), surfacing registration/expiry dates and registrant contact info.
+# Independent of the main recon pipeline - triggered from a target's report
+# page, not run automatically.
+# ---------------------------------------------------------------------------
+
+def _clean_domain_candidate(raw: str) -> str:
+    d = raw.strip().strip(",").lower()
+    d = re.sub(r"^https?://", "", d)
+    d = d.split("/")[0]
+    d = d.strip(".")
+    return d
+
+
+def _run_whois(domain: str, timeout: int = 20) -> str:
+    """Runs the system `whois` command and returns its raw text output, or an
+    empty string on failure/timeout (e.g. the `whois` binary isn't
+    installed, or the TLD's whois server didn't answer)."""
+    try:
+        p = subprocess.run(["whois", domain], capture_output=True, text=True, timeout=timeout)
+        return p.stdout or ""
+    except Exception:
+        return ""
+
+
+# Different registries/registrars label the same fields very differently.
+# Each list is tried in order; the first pattern that matches (and whose
+# value isn't a privacy-redaction placeholder) wins.
+_WHOIS_FIELD_PATTERNS: Dict[str, List[str]] = {
+    "creation_date": [
+        r"^\s*Creation Date:\s*(.+)$",
+        r"^\s*Domain Registration Date:\s*(.+)$",
+        r"^\s*Registered on:\s*(.+)$",
+        r"^\s*Registration Time:\s*(.+)$",
+        r"^\s*Domain Create Date:\s*(.+)$",
+        r"^\s*created-date:\s*(.+)$",
+        r"^\s*created:\s*(.+)$",
+        r"^\s*\[Registered Date\]\s*(.+)$",
+    ],
+    "expiry_date": [
+        r"^\s*Registry Expiry Date:\s*(.+)$",
+        r"^\s*Registrar Registration Expiration Date:\s*(.+)$",
+        r"^\s*Domain Expiration Date:\s*(.+)$",
+        r"^\s*Expiration Date:\s*(.+)$",
+        r"^\s*Expiry [Dd]ate:\s*(.+)$",
+        r"^\s*paid-till:\s*(.+)$",
+        r"^\s*Renewal [Dd]ate:\s*(.+)$",
+        r"^\s*\[Expires on\]\s*(.+)$",
+    ],
+    "registrant_name": [
+        r"^\s*Registrant Name:\s*(.+)$",
+        r"^\s*Registrant Organization:\s*(.+)$",
+        r"^\s*Registrant Contact Organisation:\s*(.+)$",
+        r"^\s*Holder [Nn]ame:\s*(.+)$",
+        r"^\s*Registrant:\s*(.+)$",
+        r"^\s*org:\s*(.+)$",
+    ],
+    "registrant_email": [
+        r"^\s*Registrant Email:\s*(.+)$",
+        r"^\s*Registrant Contact Email:\s*(.+)$",
+        r"^\s*Admin Email:\s*(.+)$",
+        r"^\s*Tech Email:\s*(.+)$",
+        r"^\s*e-mail:\s*(.+)$",
+    ],
+}
+
+_WHOIS_REDACTED_RE = re.compile(
+    r"(?i)redacted|not disclosed|data protect(ed|ion)|privacy|withheld|gdpr|not available|query the whois"
+)
+
+_WHOIS_UNREGISTERED_RE = re.compile(
+    r"(?i)no match|not found|no data found|domain not found|status:\s*free|no object found|"
+    r"no entries found|is available for registration"
+)
+
+# Tried in order; the first one that parses wins. Covers the ISO/RFC3339
+# variants most gTLD registries use plus the handful of other formats seen
+# in the wild (ccTLDs, JPRS, European registries, etc.).
+_WHOIS_DATE_FORMATS = [
+    "%Y-%m-%dT%H:%M:%SZ",
+    "%Y-%m-%dT%H:%M:%S.%fZ",
+    "%Y-%m-%dT%H:%M:%S%z",
+    "%Y-%m-%d %H:%M:%S",
+    "%Y-%m-%d",
+    "%d-%b-%Y",
+    "%d-%b-%Y %H:%M:%S %Z",
+    "%d.%m.%Y",
+    "%Y.%m.%d",
+    "%Y/%m/%d",
+    "%d/%m/%Y",
+    "%Y%m%d",
+]
+
+
+def _extract_whois_field(raw: str, patterns: List[str]) -> Optional[str]:
+    for pat in patterns:
+        m = re.search(pat, raw, re.IGNORECASE | re.MULTILINE)
+        if not m:
+            continue
+        val = re.sub(r"\s+", " ", m.group(1).strip())
+        if not val or _WHOIS_REDACTED_RE.search(val):
+            continue
+        return val
+    return None
+
+
+def _parse_whois_date(raw: Optional[str]) -> Optional[str]:
+    if not raw:
+        return None
+    cleaned = re.sub(r"\s*\([^)]*\)\s*$", "", raw.strip()).strip()
+    for fmt in _WHOIS_DATE_FORMATS:
+        try:
+            return datetime.strptime(cleaned, fmt).date().isoformat()
+        except ValueError:
+            continue
+    # Last resort: pull the first yyyy-mm-dd-shaped token out of the string,
+    # in case it's wrapped in text our format list doesn't cover verbatim.
+    m = re.search(r"(\d{4})[-/.](\d{2})[-/.](\d{2})", cleaned)
+    if m:
+        try:
+            return datetime(int(m.group(1)), int(m.group(2)), int(m.group(3))).date().isoformat()
+        except ValueError:
+            return None
+    return None
+
+
+def _whois_lookup(domain: str) -> Dict[str, Any]:
+    """Looks up and parses WHOIS for a single domain. Never raises - any
+    failure is reported back in the 'error' field so one bad domain can't
+    take down the whole portfolio check."""
+    raw = _run_whois(domain)
+    if not raw.strip():
+        return {
+            "status": "unknown",
+            "creation_date": None,
+            "expiry_date": None,
+            "registrant_name": None,
+            "registrant_email": None,
+            "error": "No WHOIS response (whois not installed, TLD's server unreachable, or rate-limited).",
+        }
+    if _WHOIS_UNREGISTERED_RE.search(raw):
+        return {
+            "status": "unregistered",
+            "creation_date": None,
+            "expiry_date": None,
+            "registrant_name": None,
+            "registrant_email": None,
+            "error": "Domain does not appear to be registered.",
+        }
+
+    creation_date = _parse_whois_date(_extract_whois_field(raw, _WHOIS_FIELD_PATTERNS["creation_date"]))
+    expiry_date = _parse_whois_date(_extract_whois_field(raw, _WHOIS_FIELD_PATTERNS["expiry_date"]))
+    registrant_name = _extract_whois_field(raw, _WHOIS_FIELD_PATTERNS["registrant_name"])
+    registrant_email = _extract_whois_field(raw, _WHOIS_FIELD_PATTERNS["registrant_email"])
+
+    status = "unknown"
+    if expiry_date:
+        try:
+            days_left = (datetime.strptime(expiry_date, "%Y-%m-%d").date() - datetime.now(timezone.utc).date()).days
+            if days_left < 0:
+                status = "expired"
+            elif days_left <= 183:  # ~6 months
+                status = "warning"
+            else:
+                status = "ok"
+        except ValueError:
+            status = "unknown"
+
+    return {
+        "status": status,
+        "creation_date": creation_date,
+        "expiry_date": expiry_date,
+        "registrant_name": registrant_name,
+        "registrant_email": registrant_email,
+        "error": None,
+    }
+
+
+def run_whois_portfolio_scan(domain: str, domains_text: str, config: Optional[Dict[str, Any]] = None,
+                              job_domain: Optional[str] = None, max_domains: int = 100) -> Dict[str, Any]:
+    """Runs a WHOIS lookup for every domain in a user-pasted list (one per
+    line or comma-separated) and stores the result on the target's own
+    state, keyed by that domain's report page rather than globally."""
+    import main as m  # deferred import: avoids a circular import at module load
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    seen = set()
+    candidates: List[str] = []
+    for raw in re.split(r"[\s,]+", (domains_text or "").strip()):
+        d = _clean_domain_candidate(raw)
+        if not d or d in seen:
+            continue
+        seen.add(d)
+        candidates.append(d)
+    candidates = candidates[:max_domains]
+
+    results: Dict[str, Any] = {}
+    if candidates:
+        # WHOIS is a network round trip per registry and can be slow; a small
+        # thread pool keeps a few dozen domains from taking minutes serially.
+        with ThreadPoolExecutor(max_workers=8) as executor:
+            future_map = {executor.submit(_whois_lookup, d): d for d in candidates}
+            for future in as_completed(future_map):
+                d = future_map[future]
+                try:
+                    results[d] = future.result()
+                except Exception as exc:
+                    results[d] = {
+                        "status": "unknown", "creation_date": None, "expiry_date": None,
+                        "registrant_name": None, "registrant_email": None,
+                        "error": f"Lookup failed: {exc}",
+                    }
+
+    portfolio = {
+        "domains_input": domains_text or "",
+        "checked_at": datetime.now(timezone.utc).isoformat(),
+        "results": results,
+    }
+
+    state = m.load_state(domain)
+    tgt = m.ensure_target_state(state, domain)
+    tgt["whois_portfolio"] = portfolio
+    m.save_state(state)
+
+    if job_domain:
+        expired = sum(1 for r in results.values() if r["status"] == "expired")
+        warning = sum(1 for r in results.values() if r["status"] == "warning")
+        m.job_log_append(
+            job_domain,
+            f"WHOIS portfolio: checked {len(results)} domain(s) - {expired} expired, {warning} expiring within 6 months.",
+            "whois_portfolio",
+        )
+    return portfolio
