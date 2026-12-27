@@ -8339,6 +8339,12 @@ def generate_html_dashboard(state: Optional[Dict[str, Any]] = None) -> None:
         ".sev-high { background:#f97316; }",
         ".sev-critical { background:#b91c1c; }",
         ".badge { background:#1f2937; padding:2px 6px; border-radius:999px; font-size:11px; margin-right:4px; }",
+        ".mailsec-badge { display:inline-block; padding:2px 8px; border-radius:999px; font-size:11px; font-weight:600; margin-right:4px; }",
+        ".mailsec-ok { background:#16a34a; color:#ffffff; }",
+        ".mailsec-warn { background:#eab308; color:#111827; }",
+        ".mailsec-fail { background:#dc2626; color:#ffffff; }",
+        ".mailsec-skip { background:#374151; color:#9ca3af; }",
+        ".mailsec-detail { font-size:11px; color:#94a3b8; margin-top:4px; max-width:320px; overflow-wrap:break-word; }",
         "</style>",
         "</head>",
         "<body>",
@@ -9402,6 +9408,12 @@ button:hover { background:#1d4ed8; }
 .gallery-url { color:#60a5fa; text-decoration:none; font-size:12px; word-break:break-all; display:block; margin-bottom:8px; }
 .gallery-url:hover { text-decoration:underline; }
 .gallery-meta { font-size:11px; color:var(--muted); }
+.mailsec-badge { display:inline-block; padding:2px 8px; border-radius:999px; font-size:11px; font-weight:600; margin-right:4px; }
+.mailsec-ok { background:#16a34a; color:#ffffff; }
+.mailsec-warn { background:#eab308; color:#111827; }
+.mailsec-fail { background:#dc2626; color:#ffffff; }
+.mailsec-skip { background:#374151; color:#9ca3af; }
+.mailsec-detail { font-size:11px; color:#94a3b8; margin-top:4px; max-width:320px; overflow-wrap:break-word; }
 @media (max-width: 900px) {
   .app-shell { flex-direction:column; }
   .sidebar { width:100%; height:auto; position:relative; }
@@ -11485,10 +11497,10 @@ function renderMailsecOverview(targets) {
     if (!ms) return;
     rows.push({
       domain,
-      mx: (ms.mx || {}).status || 'skipped',
-      spf: (ms.spf || {}).status || 'skipped',
-      dmarc: (ms.dmarc || {}).status || 'skipped',
-      dkim: (ms.dkim || {}).status || 'skipped',
+      mx: ms.mx || {},
+      spf: ms.spf || {},
+      dmarc: ms.dmarc || {},
+      dkim: ms.dkim || {},
     });
   });
 
@@ -11498,8 +11510,27 @@ function renderMailsecOverview(targets) {
   }
 
   const badge = (status) => {
-    const cls = status === 'ok' ? 'tag sev-low' : status === 'warn' ? 'tag sev-medium' : status === 'fail' ? 'tag sev-high' : 'badge';
-    return `<span class="${cls}">${escapeHtml(status)}</span>`;
+    const cls = status === 'ok' ? 'mailsec-badge mailsec-ok' : status === 'warn' ? 'mailsec-badge mailsec-warn' : status === 'fail' ? 'mailsec-badge mailsec-fail' : 'mailsec-badge mailsec-skip';
+    return '<span class="' + cls + '">' + escapeHtml(status || 'skipped') + '</span>';
+  };
+
+  const detailText = (field) => {
+    if (Array.isArray(field.records) && field.records.length) {
+      return field.records.join(String.fromCharCode(10));
+    }
+    return field.message || '';
+  };
+
+  const cellHtml = (field) => {
+    const status = field.status || 'skipped';
+    const detail = detailText(field);
+    let detailHtml = '';
+    if (detail) {
+      const safeDetail = escapeHtml(detail);
+      const safeDetailBr = safeDetail.split(String.fromCharCode(10)).join('<br>');
+      detailHtml = '<div class="mailsec-detail" title="' + safeDetail + '">' + safeDetailBr + '</div>';
+    }
+    return '<td>' + badge(status) + detailHtml + '</td>';
   };
 
   rows.sort((a, b) => a.domain.localeCompare(b.domain));
@@ -11512,10 +11543,10 @@ function renderMailsecOverview(targets) {
           ${rows.map(r => `
             <tr>
               <td>${escapeHtml(r.domain)}</td>
-              <td>${badge(r.mx)}</td>
-              <td>${badge(r.spf)}</td>
-              <td>${badge(r.dmarc)}</td>
-              <td>${badge(r.dkim)}</td>
+              ${cellHtml(r.mx)}
+              ${cellHtml(r.spf)}
+              ${cellHtml(r.dmarc)}
+              ${cellHtml(r.dkim)}
             </tr>`).join('')}
         </tbody>
       </table>
