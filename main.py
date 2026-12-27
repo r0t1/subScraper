@@ -9527,6 +9527,11 @@ button:hover { background:#1d4ed8; }
           <div id="overview-mailsec-findings"></div>
         </div>
         <div class="card" style="margin: 24px 0;">
+          <h3>Mail Security &mdash; Subdomains</h3>
+          <p class="muted">Subdomains that publish their own MX records are checked for their own SPF/DMARC/DKIM, since these are never inherited from the parent domain.</p>
+          <div id="overview-mailsec-subdomains-findings"></div>
+        </div>
+        <div class="card" style="margin: 24px 0;">
           <h3>Recent Targets</h3>
           <p class="muted">Quick overview of all tracked domains</p>
           <div id="overview-targets-list"></div>
@@ -11566,6 +11571,94 @@ function renderMailsecOverview(targets) {
   `;
 }
 
+function renderMailsecSubdomainsOverview(targets) {
+  const container = document.getElementById('overview-mailsec-subdomains-findings');
+  if (!container) return;
+
+  let scannedTargets = 0, hostsChecked = 0, hostsWithMx = 0, hostsWithIssues = 0;
+  const rows = [];
+
+  Object.entries(targets || {}).forEach(([domain, info]) => {
+    const sub = info && info.mailsec_subdomains;
+    if (!sub) return;
+    scannedTargets += 1;
+    const sm = sub.summary || {};
+    hostsChecked += Number(sm.hosts_checked || 0);
+    hostsWithMx += Number(sm.hosts_with_mx || 0);
+    hostsWithIssues += Number(sm.hosts_with_issues || 0);
+    Object.entries(sub.results || {}).forEach(([host, r]) => {
+      if (!r) return;
+      rows.push({
+        domain,
+        host,
+        mx: r.mx || {},
+        spf: r.spf || {},
+        dmarc: r.dmarc || {},
+        dkim: r.dkim || {},
+        hasIssue: (r.spf && r.spf.status === 'fail') || (r.dmarc && r.dmarc.status === 'fail'),
+      });
+    });
+  });
+
+  if (!scannedTargets) {
+    container.innerHTML = '<div class="section-placeholder">No subdomain mail security results yet. This runs right after the root-domain mail security check, once subdomains are known.</div>';
+    return;
+  }
+  if (!rows.length) {
+    container.innerHTML = `<p class="muted" style="margin-top:0;">${scannedTargets} target(s) checked &middot; ${hostsChecked} subdomain(s) checked &middot; <strong>none publish their own MX records</strong>.</p>`;
+    return;
+  }
+
+  const badge = (status) => {
+    const cls = status === 'ok' ? 'mailsec-badge mailsec-ok' : status === 'warn' ? 'mailsec-badge mailsec-warn' : status === 'fail' ? 'mailsec-badge mailsec-fail' : 'mailsec-badge mailsec-skip';
+    return '<span class="' + cls + '">' + escapeHtml(status || 'skipped') + '</span>';
+  };
+
+  const detailText = (field) => {
+    if (Array.isArray(field.records) && field.records.length) {
+      return field.records.join(String.fromCharCode(10));
+    }
+    return field.message || '';
+  };
+
+  const cellHtml = (field) => {
+    const status = field.status || 'skipped';
+    const detail = detailText(field);
+    let detailHtml = '';
+    if (detail) {
+      const safeDetail = escapeHtml(detail);
+      const safeDetailBr = safeDetail.split(String.fromCharCode(10)).join('<br>');
+      detailHtml = '<div class="mailsec-detail" title="' + safeDetail + '">' + safeDetailBr + '</div>';
+    }
+    return '<td>' + badge(status) + detailHtml + '</td>';
+  };
+
+  rows.sort((a, b) => (Number(b.hasIssue) - Number(a.hasIssue)) || a.domain.localeCompare(b.domain) || a.host.localeCompare(b.host));
+
+  container.innerHTML = `
+    <p class="muted" style="margin-top:0;">
+      ${scannedTargets} target(s) checked &middot; ${hostsChecked} subdomain(s) checked &middot;
+      <strong>${hostsWithMx}</strong> with their own MX &middot; <strong>${hostsWithIssues}</strong> with SPF/DMARC gaps
+    </p>
+    <div class="table-wrapper">
+      <table class="targets-table">
+        <thead><tr><th>Domain</th><th>Host</th><th>MX</th><th>SPF</th><th>DMARC</th><th>DKIM</th></tr></thead>
+        <tbody>
+          ${rows.map(r => `
+            <tr>
+              <td>${escapeHtml(r.domain)}</td>
+              <td>${escapeHtml(r.host)}</td>
+              ${cellHtml(r.mx)}
+              ${cellHtml(r.spf)}
+              ${cellHtml(r.dmarc)}
+              ${cellHtml(r.dkim)}
+            </tr>`).join('')}
+        </tbody>
+      </table>
+    </div>
+  `;
+}
+
 function renderTakeoverOverview(targets) {
   const container = document.getElementById('overview-takeover-findings');
   if (!container) return;
@@ -13337,6 +13430,7 @@ function attachOverviewFilterListeners() {
     renderTakeoverOverview(latestTargetsData);
     renderCorsOverview(latestTargetsData);
     renderMailsecOverview(latestTargetsData);
+    renderMailsecSubdomainsOverview(latestTargetsData);
   };
   
   if (domainSearch) {
@@ -14764,6 +14858,7 @@ async function fetchState() {
     renderTakeoverOverview(data.targets || {});
     renderCorsOverview(data.targets || {});
     renderMailsecOverview(data.targets || {});
+    renderMailsecSubdomainsOverview(data.targets || {});
     renderTargets(data.targets || {});
     renderSettings(data.config || {}, data.tools || {});
     renderWorkers(data.workers || {});
