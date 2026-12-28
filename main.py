@@ -682,6 +682,19 @@ def init_database() -> None:
         ON completed_jobs(domain)
     """)
     
+    # Custom Tools (Custom Tools page - ViewDNS.info OSINT lookups) results.
+    # Standalone, not tied to any target: one row per tool, overwritten on
+    # each run (no history), keyed by a fixed tool name such as
+    # 'viewdns_reverse_ip'.
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS custom_tool_results (
+            tool TEXT PRIMARY KEY,
+            input TEXT,
+            data TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+    """)
+
     # Monitors table
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS monitors (
@@ -1805,6 +1818,7 @@ def default_config() -> Dict[str, Any]:
         "screenshots_dir": str(SCREENSHOTS_DIR.resolve()),
         "default_interval": DEFAULT_INTERVAL,
         "default_wordlist": "",
+        "viewdns_api_key": "",
         "skip_nikto_by_default": False,
         "enable_screenshots": True,
         "enable_amass": True,
@@ -1932,6 +1946,41 @@ def get_monitors_snapshot() -> List[Dict[str, Any]]:
     with MONITOR_LOCK:
         snapshot = copy.deepcopy(MONITOR_STATE)
     return list(snapshot.values())
+
+
+# Custom Tools page (ViewDNS.info OSINT lookups) - standalone, not tied to any
+# target. One row per tool in its own small table; each run overwrites the
+# previous result for that tool (no history kept).
+def get_custom_tool_result(tool: str) -> Optional[Dict[str, Any]]:
+    db = get_db()
+    cursor = db.cursor()
+    cursor.execute("SELECT input, data, updated_at FROM custom_tool_results WHERE tool = ?", (tool,))
+    row = cursor.fetchone()
+    if not row:
+        return None
+    try:
+        data = json.loads(row[1])
+    except json.JSONDecodeError:
+        data = None
+    return {"input": row[0], "data": data, "updated_at": row[2]}
+
+
+def get_all_custom_tool_results() -> Dict[str, Any]:
+    return {
+        tool: get_custom_tool_result(tool)
+        for tool in ("viewdns_reverse_ip", "viewdns_reverse_whois", "viewdns_ip_history", "viewdns_subdomains")
+    }
+
+
+def save_custom_tool_result(tool: str, input_value: str, data: Dict[str, Any]) -> None:
+    db = get_db()
+    cursor = db.cursor()
+    now = datetime.now(timezone.utc).isoformat()
+    cursor.execute(
+        "INSERT OR REPLACE INTO custom_tool_results (tool, input, data, updated_at) VALUES (?, ?, ?, ?)",
+        (tool, input_value, json.dumps(data), now)
+    )
+    db.commit()
 
 
 def list_monitors(limit_entries: int = MAX_MONITOR_ENTRIES) -> List[Dict[str, Any]]:
@@ -3423,6 +3472,12 @@ def update_config_settings(values: Dict[str, Any]) -> Tuple[bool, str, Dict[str,
         new_wordlist = str(values.get("default_wordlist") or "").strip()
         if cfg.get("default_wordlist", "") != new_wordlist:
             cfg["default_wordlist"] = new_wordlist
+            changed = True
+
+    if "viewdns_api_key" in values:
+        new_viewdns_key = str(values.get("viewdns_api_key") or "").strip()
+        if cfg.get("viewdns_api_key", "") != new_viewdns_key:
+            cfg["viewdns_api_key"] = new_viewdns_key
             changed = True
 
     if "default_interval" in values:
@@ -9456,6 +9511,7 @@ button:hover { background:#1d4ed8; }
       <a class="nav-link" data-view="targets" href="#targets">Targets</a>
       <a class="nav-link" data-view="settings" href="#settings">Settings</a>
       <a class="nav-link" data-view="database" href="#database">Database</a>
+      <a class="nav-link" data-view="customtools" href="#customtools">Custom Tools</a>
       <a class="nav-link" data-view="howto" href="#howto">How to use this tool</a>
       <a class="nav-link" data-view="guide" href="#guide">User Guide</a>
     </nav>
@@ -9777,6 +9833,9 @@ button:hover { background:#1d4ed8; }
               <h3>General Settings</h3>
               <label>Default wordlist
                 <input id="settings-wordlist" type="text" name="default_wordlist" placeholder="./w.txt" />
+              </label>
+              <label>ViewDNS.info API key
+                <input id="settings-viewdns-api-key" type="text" name="viewdns_api_key" placeholder="Used by the Custom Tools page (Reverse IP, Reverse Whois, IP History, Subdomain Discovery)" />
               </label>
               <label>Default interval (seconds)
                 <input id="settings-interval" type="number" name="default_interval" min="5" />
@@ -10348,6 +10407,80 @@ button:hover { background:#1d4ed8; }
       </div>
     </section>
 
+    <section class="module" data-view="customtools">
+      <div class="module-header">
+        <h2>Custom Tools</h2>
+        <p class="muted">OSINT lookups powered by ViewDNS.info. Needs an API key configured under Settings &gt; General Settings.</p>
+      </div>
+      <div class="module-body">
+
+        <div class="card" style="margin-bottom: 20px;">
+          <h3>Reverse IP Lookup</h3>
+          <p class="muted">Find all domains known to be hosted on the same server as a given domain or IP address.</p>
+          <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 12px;">
+            <input id="vdns-reverseip-input" type="text" placeholder="example.com or 1.2.3.4" style="flex: 1; min-width: 220px;" />
+            <button class="btn secondary small" id="vdns-reverseip-btn">Lookup</button>
+            <span class="muted" id="vdns-reverseip-meta"></span>
+          </div>
+          <div class="table-wrapper" style="overflow-x: auto;">
+            <table class="targets-table">
+              <thead><tr><th>Domain</th><th>Last Resolved</th></tr></thead>
+              <tbody id="vdns-reverseip-tbody"><tr><td class="muted" colspan="2">No lookup run yet.</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card" style="margin-bottom: 20px;">
+          <h3>Reverse Whois Lookup</h3>
+          <p class="muted">Find all domains registered by the same individual or organisation. Search by registrant name, email, domain or company name.</p>
+          <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 12px;">
+            <input id="vdns-reversewhois-input" type="text" placeholder="name, email, domain or company" style="flex: 1; min-width: 220px;" />
+            <button class="btn secondary small" id="vdns-reversewhois-btn">Lookup</button>
+            <span class="muted" id="vdns-reversewhois-meta"></span>
+          </div>
+          <div class="table-wrapper" style="overflow-x: auto;">
+            <table class="targets-table">
+              <thead><tr><th>Domain</th><th>Created Date</th><th>Registrar</th></tr></thead>
+              <tbody id="vdns-reversewhois-tbody"><tr><td class="muted" colspan="3">No lookup run yet.</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card" style="margin-bottom: 20px;">
+          <h3>IP History</h3>
+          <p class="muted">Show the historical IP addresses a domain has resolved to over time.</p>
+          <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 12px;">
+            <input id="vdns-iphistory-input" type="text" placeholder="example.com" style="flex: 1; min-width: 220px;" />
+            <button class="btn secondary small" id="vdns-iphistory-btn">Lookup</button>
+            <span class="muted" id="vdns-iphistory-meta"></span>
+          </div>
+          <div class="table-wrapper" style="overflow-x: auto;">
+            <table class="targets-table">
+              <thead><tr><th>IP Address</th><th>Location</th><th>Owner</th><th>Last Seen</th></tr></thead>
+              <tbody id="vdns-iphistory-tbody"><tr><td class="muted" colspan="4">No lookup run yet.</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card" style="margin-bottom: 20px;">
+          <h3>Subdomain Discovery</h3>
+          <p class="muted">Find subdomains known to ViewDNS.info for a domain. Kept separate from this tool's own subdomain enumeration (amass/subfinder/etc.) - purely a reference list.</p>
+          <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 12px;">
+            <input id="vdns-subdomains-input" type="text" placeholder="example.com" style="flex: 1; min-width: 220px;" />
+            <button class="btn secondary small" id="vdns-subdomains-btn">Lookup</button>
+            <span class="muted" id="vdns-subdomains-meta"></span>
+          </div>
+          <div class="table-wrapper" style="overflow-x: auto;">
+            <table class="targets-table">
+              <thead><tr><th>Subdomain</th><th>IP(s)</th><th>Last Resolved</th></tr></thead>
+              <tbody id="vdns-subdomains-tbody"><tr><td class="muted" colspan="3">No lookup run yet.</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+
+      </div>
+    </section>
+
     <section class="module" data-view="howto">
       <div class="module-header">
         <h2>How to use this tool</h2>
@@ -10592,6 +10725,10 @@ function setView(target) {
   if (next === 'howto' && typeof loadHowtoTools === 'function') {
     loadHowtoTools(false);
   }
+  // Refresh Custom Tools results when switching to that view
+  if (next === 'customtools' && typeof loadCustomToolsView === 'function') {
+    loadCustomToolsView();
+  }
 }
 navLinks.forEach(link => {
   link.addEventListener('click', (event) => {
@@ -10648,6 +10785,7 @@ let latestQueuedTotal = 0;
 let latestQueuedJobs = [];
 const settingsForm = document.getElementById('settings-form');
 const settingsWordlist = document.getElementById('settings-wordlist');
+const settingsViewdnsApiKey = document.getElementById('settings-viewdns-api-key');
 const settingsInterval = document.getElementById('settings-interval');
 const settingsWildcardTlds = document.getElementById('settings-wildcard-tlds');
 const settingsSkipNikto = document.getElementById('settings-skip-nikto');
@@ -14860,6 +14998,7 @@ function renderSettings(config, tools) {
 
   if (!settingsFormDirty) {
     settingsWordlist.value = config.default_wordlist || '';
+    if (settingsViewdnsApiKey) settingsViewdnsApiKey.value = config.viewdns_api_key || '';
     settingsInterval.value = config.default_interval || 30;
     settingsWildcardTlds.value = (config.wildcard_tlds || []).join(', ');
     settingsSkipNikto.checked = !!config.skip_nikto_by_default;
@@ -15109,6 +15248,7 @@ if (settingsForm) {
       
       const payload = {
         default_wordlist: settingsWordlist ? settingsWordlist.value : '',
+        viewdns_api_key: settingsViewdnsApiKey ? settingsViewdnsApiKey.value : '',
         default_interval: settingsInterval ? settingsInterval.value : '',
         wildcard_tlds: settingsWildcardTlds ? settingsWildcardTlds.value : '',
         skip_nikto_by_default: settingsSkipNikto ? settingsSkipNikto.checked : false,
@@ -16111,6 +16251,128 @@ window.addEventListener('hashchange', () => {
   }
 })();
 // ================== END DATABASE VIEWER ==================
+
+// ================== CUSTOM TOOLS (ViewDNS.info) ==================
+(function () {
+  const customTools = [
+    {
+      key: 'viewdns_reverse_ip', input: 'vdns-reverseip-input', btn: 'vdns-reverseip-btn',
+      meta: 'vdns-reverseip-meta', tbody: 'vdns-reverseip-tbody',
+      endpoint: '/api/customtools/reverse-ip', field: 'host', cols: 2,
+      renderRows: (data) => (data.domains || []).map(d =>
+        `<tr><td>${escapeHtml(d.name || '')}</td><td>${escapeHtml(d.last_resolved || '—')}</td></tr>`
+      ).join(''),
+      metaText: (data) => data.domain_count != null ? `${data.domain_count} domain(s) found` : '',
+    },
+    {
+      key: 'viewdns_reverse_whois', input: 'vdns-reversewhois-input', btn: 'vdns-reversewhois-btn',
+      meta: 'vdns-reversewhois-meta', tbody: 'vdns-reversewhois-tbody',
+      endpoint: '/api/customtools/reverse-whois', field: 'q', cols: 3,
+      renderRows: (data) => (data.matches || []).map(m =>
+        `<tr><td>${escapeHtml(m.domain || '')}</td><td>${escapeHtml(m.created_date || '—')}</td><td>${escapeHtml(m.registrar || '—')}</td></tr>`
+      ).join(''),
+      metaText: (data) => data.result_count != null ? `${data.result_count} domain(s) found` : '',
+    },
+    {
+      key: 'viewdns_ip_history', input: 'vdns-iphistory-input', btn: 'vdns-iphistory-btn',
+      meta: 'vdns-iphistory-meta', tbody: 'vdns-iphistory-tbody',
+      endpoint: '/api/customtools/ip-history', field: 'domain', cols: 4,
+      renderRows: (data) => (data.records || []).map(r =>
+        `<tr><td>${escapeHtml(r.ip || '')}</td><td>${escapeHtml(r.location || '—')}</td><td>${escapeHtml(r.owner || '—')}</td><td>${escapeHtml(r.lastseen || '—')}</td></tr>`
+      ).join(''),
+      metaText: (data) => (data.records || []).length ? `${data.records.length} record(s)` : '',
+    },
+    {
+      key: 'viewdns_subdomains', input: 'vdns-subdomains-input', btn: 'vdns-subdomains-btn',
+      meta: 'vdns-subdomains-meta', tbody: 'vdns-subdomains-tbody',
+      endpoint: '/api/customtools/subdomains', field: 'domain', cols: 3,
+      renderRows: (data) => (data.subdomains || []).map(s =>
+        `<tr><td>${escapeHtml(s.name || '')}</td><td>${escapeHtml((s.ips || []).join(', ') || '—')}</td><td>${escapeHtml(s.last_resolved || '—')}</td></tr>`
+      ).join(''),
+      metaText: (data) => data.subdomain_count != null ? `${data.subdomain_count} subdomain(s) found` : '',
+    },
+  ];
+
+  function renderCustomTool(tool, entry) {
+    const tbody = document.getElementById(tool.tbody);
+    const meta = document.getElementById(tool.meta);
+    if (!tbody) return;
+    if (!entry || !entry.data) {
+      tbody.innerHTML = `<tr><td class="muted" colspan="${tool.cols}">No lookup run yet.</td></tr>`;
+      if (meta) meta.textContent = '';
+      return;
+    }
+    const data = entry.data;
+    if (data.error) {
+      tbody.innerHTML = `<tr><td class="muted" colspan="${tool.cols}">Error: ${escapeHtml(data.error)}</td></tr>`;
+      if (meta) meta.textContent = entry.updated_at ? `Last checked: ${new Date(entry.updated_at).toLocaleString()}` : '';
+      return;
+    }
+    const rows = tool.renderRows(data);
+    tbody.innerHTML = rows || `<tr><td class="muted" colspan="${tool.cols}">No results found.</td></tr>`;
+    if (meta) {
+      const metaBits = [tool.metaText(data)].filter(Boolean);
+      if (entry.updated_at) metaBits.push(`Last checked: ${new Date(entry.updated_at).toLocaleString()}`);
+      meta.textContent = metaBits.join(' · ');
+    }
+  }
+
+  async function loadCustomToolsResults() {
+    try {
+      const resp = await fetch('/api/customtools');
+      const data = await resp.json();
+      const results = (data && data.results) || {};
+      customTools.forEach(tool => renderCustomTool(tool, results[tool.key]));
+    } catch (err) {
+      // Quiet background refresh - leave existing content in place on failure.
+    }
+  }
+
+  customTools.forEach(tool => {
+    const btn = document.getElementById(tool.btn);
+    const input = document.getElementById(tool.input);
+    if (!btn || !input) return;
+    btn.addEventListener('click', async () => {
+      const value = input.value.trim();
+      if (!value) { input.focus(); return; }
+      const orig = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = 'Running…';
+      try {
+        const resp = await fetch(tool.endpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ [tool.field]: value }),
+        });
+        const data = await resp.json();
+        if (!data.success) {
+          btn.textContent = 'Error';
+          setTimeout(() => { btn.textContent = orig; btn.disabled = false; }, 4000);
+          return;
+        }
+        setTimeout(() => {
+          btn.textContent = orig;
+          btn.disabled = false;
+          loadCustomToolsResults();
+        }, 4000);
+      } catch (err) {
+        btn.textContent = 'Error';
+        setTimeout(() => { btn.textContent = orig; btn.disabled = false; }, 4000);
+      }
+    });
+  });
+
+  // Expose function so setView() can trigger it
+  window.loadCustomToolsView = function () {
+    loadCustomToolsResults();
+  };
+
+  // Also load immediately if hash is already #customtools on page load
+  if (getCurrentView() === 'customtools') {
+    loadCustomToolsResults();
+  }
+})();
+// ================== END CUSTOM TOOLS ==================
 
 </script>
 </body>
@@ -20578,6 +20840,9 @@ form.addEventListener('submit', async (e) => {
         if self.path == "/api/settings":
             self._send_json({"config": get_config()})
             return
+        if self.path == "/api/customtools":
+            self._send_json({"results": get_all_custom_tool_results()})
+            return
         if self.path == "/api/workers":
             # OPTIMIZATION: Workers endpoint for real-time updates (never cached)
             # Workers dashboard needs live data, not cached state
@@ -21134,6 +21399,10 @@ form.addEventListener('submit', async (e) => {
             "/api/subdomain/run-tool",
             "/api/target/comment",
             "/api/domain/whois-portfolio",
+            "/api/customtools/reverse-ip",
+            "/api/customtools/reverse-whois",
+            "/api/customtools/ip-history",
+            "/api/customtools/subdomains",
         }
         if self.path not in allowed:
             self.send_error(HTTPStatus.NOT_FOUND, "Not Found")
@@ -21348,6 +21617,81 @@ form.addEventListener('submit', async (e) => {
 
             threading.Thread(target=_whois_portfolio_async, name=f"whois-{domain}", daemon=True).start()
             self._send_json({"success": True, "message": f"WHOIS check started for {domain}. Refresh in a moment."})
+            return
+
+        # Custom Tools page (ViewDNS.info OSINT lookups). Standalone - not
+        # tied to any target - so unlike the routes above these don't look
+        # anything up in state["targets"].
+        if self.path == "/api/customtools/reverse-ip":
+            host = (payload.get("host") or "").strip()
+            if not host:
+                self._send_json({"success": False, "message": "A host (domain or IP) is required."}, status=HTTPStatus.BAD_REQUEST)
+                return
+            cfg = get_config()
+
+            def _viewdns_reverse_ip_async() -> None:
+                try:
+                    result = custom_checks.run_viewdns_reverse_ip(host, cfg)
+                except Exception as exc:
+                    result = {"input": host, "domain_count": None, "domains": [], "error": f"Lookup failed: {exc}"}
+                save_custom_tool_result("viewdns_reverse_ip", host, result)
+
+            threading.Thread(target=_viewdns_reverse_ip_async, name="viewdns-reverseip", daemon=True).start()
+            self._send_json({"success": True, "message": f"Reverse IP lookup started for {host}. Refresh in a moment."})
+            return
+
+        if self.path == "/api/customtools/reverse-whois":
+            query = (payload.get("q") or payload.get("query") or "").strip()
+            if not query:
+                self._send_json({"success": False, "message": "A name, email, domain or company to search for is required."}, status=HTTPStatus.BAD_REQUEST)
+                return
+            cfg = get_config()
+
+            def _viewdns_reverse_whois_async() -> None:
+                try:
+                    result = custom_checks.run_viewdns_reverse_whois(query, cfg)
+                except Exception as exc:
+                    result = {"input": query, "result_count": None, "matches": [], "error": f"Lookup failed: {exc}"}
+                save_custom_tool_result("viewdns_reverse_whois", query, result)
+
+            threading.Thread(target=_viewdns_reverse_whois_async, name="viewdns-reversewhois", daemon=True).start()
+            self._send_json({"success": True, "message": f"Reverse Whois lookup started for '{query}'. Refresh in a moment."})
+            return
+
+        if self.path == "/api/customtools/ip-history":
+            domain = (payload.get("domain") or "").strip().lower()
+            if not domain:
+                self._send_json({"success": False, "message": "A domain is required."}, status=HTTPStatus.BAD_REQUEST)
+                return
+            cfg = get_config()
+
+            def _viewdns_ip_history_async() -> None:
+                try:
+                    result = custom_checks.run_viewdns_ip_history(domain, cfg)
+                except Exception as exc:
+                    result = {"input": domain, "records": [], "error": f"Lookup failed: {exc}"}
+                save_custom_tool_result("viewdns_ip_history", domain, result)
+
+            threading.Thread(target=_viewdns_ip_history_async, name="viewdns-iphistory", daemon=True).start()
+            self._send_json({"success": True, "message": f"IP History lookup started for {domain}. Refresh in a moment."})
+            return
+
+        if self.path == "/api/customtools/subdomains":
+            domain = (payload.get("domain") or "").strip().lower()
+            if not domain:
+                self._send_json({"success": False, "message": "A domain is required."}, status=HTTPStatus.BAD_REQUEST)
+                return
+            cfg = get_config()
+
+            def _viewdns_subdomains_async() -> None:
+                try:
+                    result = custom_checks.run_viewdns_subdomains(domain, cfg)
+                except Exception as exc:
+                    result = {"input": domain, "subdomain_count": None, "subdomains": [], "error": f"Lookup failed: {exc}"}
+                save_custom_tool_result("viewdns_subdomains", domain, result)
+
+            threading.Thread(target=_viewdns_subdomains_async, name="viewdns-subdomains", daemon=True).start()
+            self._send_json({"success": True, "message": f"Subdomain Discovery started for {domain}. Refresh in a moment."})
             return
 
         if self.path == "/api/monitors":

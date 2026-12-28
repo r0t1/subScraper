@@ -10,11 +10,15 @@ Add new custom checks to this file the same way: a `run_<name>_scan()`
 function that takes (domain, config, job_domain), writes its result into the
 target's state under its own key, and returns that result dict.
 """
+import json
 import re
 import subprocess
 import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
 
 
 # ---------------------------------------------------------------------------
@@ -619,3 +623,147 @@ def run_whois_portfolio_scan(domain: str, domains_text: str, config: Optional[Di
             "whois_portfolio",
         )
     return portfolio
+
+
+# ---------------------------------------------------------------------------
+# Custom Tools page: ViewDNS.info OSINT lookups (Reverse IP, Reverse Whois,
+# IP History, Subdomain Discovery). Standalone - not tied to any target or
+# pipeline run, so these don't follow the run_<name>_scan(domain, config,
+# job_domain) convention the rest of this file uses. Each is a single
+# synchronous API call; main.py runs them in a background thread and stores
+# the result in its own small 'custom_tool_results' table (see
+# get_custom_tool_result()/save_custom_tool_result() in main.py).
+# ---------------------------------------------------------------------------
+
+_VIEWDNS_BASE = "https://api.viewdns.info"
+
+
+def _viewdns_get(endpoint: str, params: Dict[str, str], api_key: str, timeout: int = 25) -> Dict[str, Any]:
+    """Calls a ViewDNS.info API endpoint and returns the parsed JSON
+    'response' object. Raises ValueError with a human-readable message on
+    any failure (missing key, HTTP error, rate limit, bad/odd response) so
+    callers can surface it directly to the UI without a traceback."""
+    if not api_key:
+        raise ValueError("No ViewDNS.info API key configured (Custom Tools needs one - see Settings).")
+
+    query = dict(params)
+    query["apikey"] = api_key
+    query["output"] = "json"
+    url = f"{_VIEWDNS_BASE}/{endpoint}/?{urlencode(query)}"
+    req = Request(url, headers={"User-Agent": "ReconCommandCenter/1.0"})
+    try:
+        with urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+    except HTTPError as exc:
+        raise ValueError(f"ViewDNS.info returned HTTP {exc.code}.") from exc
+    except URLError as exc:
+        raise ValueError(f"Could not reach ViewDNS.info: {exc.reason}.") from exc
+    except Exception as exc:
+        raise ValueError(f"ViewDNS.info request failed: {exc}.") from exc
+
+    stripped = raw.strip()
+    if not stripped:
+        raise ValueError("ViewDNS.info returned an empty response.")
+    if "query limit reached" in stripped.lower():
+        raise ValueError("ViewDNS.info query limit reached for this API key.")
+    if "invalid api key" in stripped.lower():
+        raise ValueError("ViewDNS.info rejected the API key (check Settings).")
+
+    try:
+        parsed = json.loads(stripped)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"ViewDNS.info returned an unexpected (non-JSON) response: {stripped[:200]!r}") from exc
+
+    response = parsed.get("response") if isinstance(parsed, dict) else None
+    if not isinstance(response, dict):
+        raise ValueError(f"ViewDNS.info returned an unexpected response shape: {stripped[:200]!r}")
+    if response.get("error"):
+        raise ValueError(str(response["error"]))
+    return response
+
+
+def run_viewdns_reverse_ip(host: str, config: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Finds all domains known to be hosted on the same server/IP as `host`
+    (a domain name or an IP address), via ViewDNS.info's Reverse IP Lookup
+    API. Useful for spotting phishing sites or other assets on shared
+    hosting."""
+    import main as m  # deferred import: avoids a circular import at module load
+    cfg = config if config is not None else m.get_config()
+    api_key = (cfg.get("viewdns_api_key") or "").strip()
+    host = (host or "").strip()
+    result: Dict[str, Any] = {"input": host, "domain_count": None, "domains": [], "error": None}
+    if not host:
+        result["error"] = "A host (domain or IP) is required."
+        return result
+    try:
+        resp = _viewdns_get("reverseip", {"host": host}, api_key)
+        result["domain_count"] = resp.get("domain_count")
+        result["domains"] = resp.get("domains") or []
+    except ValueError as exc:
+        result["error"] = str(exc)
+    return result
+
+
+def run_viewdns_reverse_whois(query: str, config: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Finds domains registered by the same individual/organisation, via
+    ViewDNS.info's Reverse Whois Lookup API. Searches by registrant name,
+    email address, domain name or company name."""
+    import main as m
+    cfg = config if config is not None else m.get_config()
+    api_key = (cfg.get("viewdns_api_key") or "").strip()
+    query = (query or "").strip()
+    result: Dict[str, Any] = {"input": query, "result_count": None, "matches": [], "error": None}
+    if not query:
+        result["error"] = "A name, email address, domain or company to search for is required."
+        return result
+    try:
+        resp = _viewdns_get("reversewhois", {"q": query}, api_key)
+        result["result_count"] = resp.get("result_count")
+        result["matches"] = resp.get("matches") or []
+    except ValueError as exc:
+        result["error"] = str(exc)
+    return result
+
+
+def run_viewdns_ip_history(domain: str, config: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Shows the historical IP addresses a domain has resolved to over time,
+    via ViewDNS.info's IP History API. Useful for spotting a past origin IP
+    behind a CDN/WAF, or hosting-provider changes over time."""
+    import main as m
+    cfg = config if config is not None else m.get_config()
+    api_key = (cfg.get("viewdns_api_key") or "").strip()
+    domain = (domain or "").strip().lower()
+    result: Dict[str, Any] = {"input": domain, "records": [], "error": None}
+    if not domain:
+        result["error"] = "A domain is required."
+        return result
+    try:
+        resp = _viewdns_get("iphistory", {"domain": domain}, api_key)
+        result["records"] = resp.get("records") or []
+    except ValueError as exc:
+        result["error"] = str(exc)
+    return result
+
+
+def run_viewdns_subdomains(domain: str, config: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Finds subdomains known to ViewDNS.info for a domain, via its
+    Subdomain Discovery API. Kept entirely separate from this app's own
+    subdomain enumeration (amass/subfinder/etc.) and its per-subdomain
+    state (comments, 'interesting' flag, mailsec, ...) - purely a read-only
+    reference list for the Custom Tools page, not merged into any
+    target's tgt['subdomains']."""
+    import main as m
+    cfg = config if config is not None else m.get_config()
+    api_key = (cfg.get("viewdns_api_key") or "").strip()
+    domain = (domain or "").strip().lower()
+    result: Dict[str, Any] = {"input": domain, "subdomain_count": None, "subdomains": [], "error": None}
+    if not domain:
+        result["error"] = "A domain is required."
+        return result
+    try:
+        resp = _viewdns_get("subdomains", {"domain": domain}, api_key)
+        result["subdomain_count"] = resp.get("subdomain_count")
+        result["subdomains"] = resp.get("subdomains") or []
+    except ValueError as exc:
+        result["error"] = str(exc)
+    return result
