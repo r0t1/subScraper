@@ -10424,7 +10424,7 @@ button:hover { background:#1d4ed8; }
     <section class="module" data-view="customtools">
       <div class="module-header">
         <h2>Custom Tools</h2>
-        <p class="muted">OSINT lookups powered by ViewDNS.info. Needs an API key configured under Settings &gt; General Settings.</p>
+        <p class="muted">OSINT lookups powered by ViewDNS.info. Needs an API key configured under Settings &gt; API Keys.</p>
       </div>
       <div class="module-body">
 

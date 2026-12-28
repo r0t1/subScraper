@@ -655,7 +655,20 @@ def _viewdns_get(endpoint: str, params: Dict[str, str], api_key: str, timeout: i
         with urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
     except HTTPError as exc:
-        raise ValueError(f"ViewDNS.info returned HTTP {exc.code}.") from exc
+        try:
+            body = exc.read().decode("utf-8", errors="replace").strip()
+        except Exception:
+            body = ""
+        if exc.code == 429:
+            detail = f" {body}" if body else " (no further detail in the response body)"
+            raise ValueError(
+                f"ViewDNS.info rate-limited this request (HTTP 429).{detail} "
+                "This usually means the free/trial quota for this API key has been used up, "
+                "or too many requests were sent in a short time - wait a bit and try again, "
+                "or check your plan at viewdns.info/api/pricing."
+            ) from exc
+        detail = f": {body}" if body else "."
+        raise ValueError(f"ViewDNS.info returned HTTP {exc.code}{detail}") from exc
     except URLError as exc:
         raise ValueError(f"Could not reach ViewDNS.info: {exc.reason}.") from exc
     except Exception as exc:
