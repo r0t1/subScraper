@@ -427,6 +427,7 @@ _WHOIS_FIELD_PATTERNS: Dict[str, List[str]] = {
         r"^\s*Registrant Organization:\s*(.+)$",
         r"^\s*Registrant Contact Organisation:\s*(.+)$",
         r"^\s*Holder [Nn]ame:\s*(.+)$",
+        r"^\s*Owner Name:\s*(.+)$",
         r"^\s*Registrant:\s*(.+)$",
         r"^\s*org:\s*(.+)$",
     ],
@@ -468,6 +469,7 @@ _WHOIS_DATE_FORMATS = [
     "%d.%m.%Y",
     "%Y.%m.%d",
     "%Y/%m/%d",
+    "%d/%m/%Y %H:%M:%S",
     "%d/%m/%Y",
     "%Y%m%d",
 ]
