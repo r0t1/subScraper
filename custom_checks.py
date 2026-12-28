@@ -422,8 +422,14 @@ _WHOIS_FIELD_PATTERNS: Dict[str, List[str]] = {
 }
 
 _WHOIS_REDACTED_RE = re.compile(
-    r"(?i)redacted|not disclosed|data protect(ed|ion)|privacy|withheld|gdpr|not available|query the whois"
+    r"(?i)redacted|not disclosed|data protect(ed|ion)|privacy|withheld|gdpr|not available|"
+    r"query the (whois|rdds)|registration private|domains by proxy|whoisguard|identity protect"
 )
+
+# A genuine email address, not a privacy-proxy "contact the owner" web form
+# (several registrars, e.g. GoDaddy, put a plain https:// link in the
+# Registrant Email field instead of a redaction placeholder).
+_EMAIL_SHAPE_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
 
 _WHOIS_UNREGISTERED_RE = re.compile(
     r"(?i)no match|not found|no data found|domain not found|status:\s*free|no object found|"
@@ -449,13 +455,18 @@ _WHOIS_DATE_FORMATS = [
 ]
 
 
-def _extract_whois_field(raw: str, patterns: List[str]) -> Optional[str]:
+def _extract_whois_field(raw: str, patterns: List[str], validate_email: bool = False) -> Optional[str]:
     for pat in patterns:
         m = re.search(pat, raw, re.IGNORECASE | re.MULTILINE)
         if not m:
             continue
         val = re.sub(r"\s+", " ", m.group(1).strip())
         if not val or _WHOIS_REDACTED_RE.search(val):
+            continue
+        if validate_email and not _EMAIL_SHAPE_RE.match(val):
+            # Not actually an email address (e.g. a "contact the owner" web
+            # form URL some registrars put in this field) - treat it the
+            # same as a redacted/withheld value.
             continue
         return val
     return None
@@ -508,7 +519,7 @@ def _whois_lookup(domain: str) -> Dict[str, Any]:
     creation_date = _parse_whois_date(_extract_whois_field(raw, _WHOIS_FIELD_PATTERNS["creation_date"]))
     expiry_date = _parse_whois_date(_extract_whois_field(raw, _WHOIS_FIELD_PATTERNS["expiry_date"]))
     registrant_name = _extract_whois_field(raw, _WHOIS_FIELD_PATTERNS["registrant_name"])
-    registrant_email = _extract_whois_field(raw, _WHOIS_FIELD_PATTERNS["registrant_email"])
+    registrant_email = _extract_whois_field(raw, _WHOIS_FIELD_PATTERNS["registrant_email"], validate_email=True)
 
     status = "unknown"
     if expiry_date:

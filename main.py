@@ -14250,6 +14250,7 @@ async function renderReportDetail(domain) {
     <textarea id="whois-portfolio-input" rows="4" style="width:100%; font-family:monospace; background:var(--bg-alt,#0f172a); color:inherit; border:1px solid var(--border,#334155); border-radius:6px; padding:8px;" placeholder="example.cl&#10;example.cy&#10;example.de">${escapeHtml(whoisDomainsInput)}</textarea>
     <div style="margin:10px 0; display:flex; align-items:center; gap:10px;">
       <button class="btn secondary small" data-whois-check-btn data-domain="${escapeHtml(domain)}">Check WHOIS</button>
+      ${whoisRows.length ? `<button class="btn secondary small" data-whois-download-csv data-domain="${escapeHtml(domain)}">Download CSV</button>` : ''}
       ${whoisCheckedAt ? `<span class="muted">Last checked: ${escapeHtml(whoisCheckedAt)}</span>` : ''}
     </div>
     ${whoisRows.length ? `
@@ -14378,6 +14379,32 @@ async function renderReportDetail(domain) {
         whoisCheckBtn.textContent = 'Error';
         setTimeout(() => { whoisCheckBtn.textContent = orig; whoisCheckBtn.disabled = false; }, 4000);
       }
+    });
+  }
+  const whoisDownloadBtn = detail.querySelector('[data-whois-download-csv]');
+  if (whoisDownloadBtn) {
+    whoisDownloadBtn.addEventListener('click', () => {
+      const csvEscape = (v) => {
+        const s = String(v === undefined || v === null ? '' : v);
+        return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+      };
+      const header = ['Domain Name', 'Creation Date', 'Registrant Name', 'Registrant Email', 'Expiry Date', 'Status'];
+      const lines = [header.map(csvEscape).join(',')];
+      whoisRows.forEach(r => {
+        lines.push([
+          r.domain, r.creation_date || '', r.registrant_name || '', r.registrant_email || '',
+          r.expiry_date || '', r.status || '',
+        ].map(csvEscape).join(','));
+      });
+      const blob = new Blob([lines.join('\r\n')], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${domain}-whois-portfolio.csv`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
     });
   }
   attachSubdomainFilters(detail);
