@@ -12,6 +12,7 @@ target's state under its own key, and returns that result dict.
 """
 import re
 import subprocess
+import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -369,15 +370,32 @@ def _clean_domain_candidate(raw: str) -> str:
     return d
 
 
-def _run_whois(domain: str, timeout: int = 20) -> str:
+def _run_whois(domain: str, timeout: int = 20, retries: int = 2) -> str:
     """Runs the system `whois` command and returns its raw text output, or an
     empty string on failure/timeout (e.g. the `whois` binary isn't
-    installed, or the TLD's whois server didn't answer)."""
-    try:
-        p = subprocess.run(["whois", domain], capture_output=True, text=True, timeout=timeout)
-        return p.stdout or ""
-    except Exception:
-        return ""
+    installed, or the TLD's whois server didn't answer).
+
+    Retries with a short backoff on an empty/failed response. Some ccTLD
+    whois servers (observed with .pt's whois.dns.pt) occasionally return
+    nothing or time out when several lookups run concurrently (this scan
+    fires up to 8 domains in parallel), even though a lone retry right
+    after succeeds - so a single empty result isn't treated as final."""
+    last_err = ""
+    for attempt in range(retries + 1):
+        try:
+            p = subprocess.run(["whois", domain], capture_output=True, text=True, timeout=timeout)
+            if p.stdout and p.stdout.strip():
+                return p.stdout
+            last_err = (p.stderr or "").strip()
+        except Exception as exc:
+            last_err = str(exc)
+        if attempt < retries:
+            time.sleep(2 + attempt * 3)
+    if last_err:
+        log_fn = globals().get("_whois_debug_log")
+        if callable(log_fn):
+            log_fn(f"whois {domain}: no usable response after {retries + 1} attempt(s): {last_err}")
+    return ""
 
 
 # Different registries/registrars label the same fields very differently.
