@@ -14240,8 +14240,8 @@ async function renderReportDetail(domain) {
       <td>${escapeHtml(r.creation_date || '—')}</td>
       <td>${escapeHtml(r.registrant_name || '—')}</td>
       <td>${escapeHtml(r.registrant_email || '—')}</td>
-      <td>
-        <span class="mailsec-badge ${whoisBadgeClass(r.status)}">${escapeHtml(r.expiry_date || r.status || 'unknown')}</span>
+      <td style="white-space:nowrap;">
+        <span class="mailsec-badge ${whoisBadgeClass(r.status)}" style="white-space:nowrap;">${escapeHtml(r.expiry_date || r.status || 'unknown')}</span>
         ${r.error ? `<div class="mailsec-detail">${escapeHtml(r.error)}</div>` : ''}
       </td>
     </tr>`).join('');
@@ -14256,7 +14256,7 @@ async function renderReportDetail(domain) {
     ${whoisRows.length ? `
     <div class="table-wrapper">
       <table class="targets-table">
-        <thead><tr><th>Domain Name</th><th>Creation Date</th><th>Registrant Name</th><th>Registrant Email</th><th>Expiry Date</th></tr></thead>
+        <thead><tr><th>Domain Name</th><th>Creation Date</th><th>Registrant Name</th><th>Registrant Email</th><th style="white-space:nowrap; width:1%;">Expiry Date</th></tr></thead>
         <tbody>${whoisTableRows}</tbody>
       </table>
     </div>
