@@ -9834,9 +9834,6 @@ button:hover { background:#1d4ed8; }
               <label>Default wordlist
                 <input id="settings-wordlist" type="text" name="default_wordlist" placeholder="./w.txt" />
               </label>
-              <label>ViewDNS.info API key
-                <input id="settings-viewdns-api-key" type="text" name="viewdns_api_key" placeholder="Used by the Custom Tools page (Reverse IP, Reverse Whois, IP History, Subdomain Discovery)" />
-              </label>
               <label>Default interval (seconds)
                 <input id="settings-interval" type="number" name="default_interval" min="5" />
               </label>
@@ -9975,6 +9972,23 @@ button:hover { background:#1d4ed8; }
                   <li>Subfinder keys: <code>~/.config/subfinder/provider-config.yaml</code></li>
                   <li>After saving keys, restart any active scans to apply changes</li>
                 </ul>
+              </div>
+
+              <!-- ViewDNS.info -->
+              <div style="background: #050b18; border: 1px solid #1f2937; border-radius: 10px; padding: 16px; margin-bottom: 16px;">
+                <div style="display: flex; justify-content: space-between; align-items: start; margin-bottom: 8px;">
+                  <div>
+                    <strong style="font-size: 15px; color: #e2e8f0;">ViewDNS.info</strong>
+                  </div>
+                </div>
+                <p style="font-size: 13px; color: var(--muted); margin: 8px 0;">
+                  Powers the Custom Tools page (Reverse IP Lookup, Reverse Whois Lookup, IP History, Subdomain Discovery).
+                  <a href="https://viewdns.info/api/" target="_blank" style="color: #60a5fa; font-size: 13px;">→ Get key</a>
+                </p>
+                <label style="display: block; margin-top: 12px;">
+                  <span style="font-size: 13px; color: var(--muted);">API Key:</span>
+                  <input type="text" id="settings-viewdns-api-key" name="viewdns_api_key" placeholder="Enter ViewDNS.info API key" style="width: 100%; margin-top: 4px;" />
+                </label>
               </div>
 
               <form id="api-keys-form">
