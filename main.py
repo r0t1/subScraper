@@ -21106,6 +21106,7 @@ form.addEventListener('submit', async (e) => {
             "/api/subdomain/comment",
             "/api/subdomain/run-tool",
             "/api/target/comment",
+            "/api/domain/whois-portfolio",
         }
         if self.path not in allowed:
             self.send_error(HTTPStatus.NOT_FOUND, "Not Found")
