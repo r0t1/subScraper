@@ -10,9 +10,11 @@ Add new custom checks to this file the same way: a `run_<name>_scan()`
 function that takes (domain, config, job_domain), writes its result into the
 target's state under its own key, and returns that result dict.
 """
+import base64
 import json
 import re
 import subprocess
+import threading
 import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
@@ -777,6 +779,277 @@ def run_viewdns_subdomains(domain: str, config: Optional[Dict[str, Any]] = None)
         resp = _viewdns_get("subdomains", {"domain": domain}, api_key)
         result["subdomain_count"] = resp.get("subdomain_count")
         result["subdomains"] = resp.get("subdomains") or []
+    except ValueError as exc:
+        result["error"] = str(exc)
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Custom Tools page: VirusTotal domain reputation check. Standalone - not
+# tied to any target, like the ViewDNS.info helpers above. Ported from a
+# standalone script the user already had (checks the domain object, its
+# subdomains/passive-DNS relations and its http/https URL objects on
+# VirusTotal, to see if the domain has ever been flagged).
+#
+# VirusTotal's free "Public API" tier is limited to 4 requests/minute and
+# 500/day. A single domain check here can easily need a dozen+ calls (one
+# per unique passive-DNS IP, on top of the domain/subdomains/resolutions/url
+# calls), so _vt_get() self-throttles to roughly one call every 16 seconds
+# and the IP-reputation lookups are capped (see run_virustotal_domain_check's
+# max_ip_lookups) to avoid burning the whole daily quota - and taking many
+# minutes - on one check. This makes the check noticeably slower than the
+# original script for domains with lots of passive DNS history; that's the
+# deliberate trade-off for staying within the free tier.
+# ---------------------------------------------------------------------------
+
+_VT_BASE_URL = "https://www.virustotal.com/api/v3"
+_VT_MIN_INTERVAL = 16  # seconds between calls - stays under the 4/min free-tier limit
+_VT_RATE_LOCK = threading.Lock()
+_VT_LAST_CALL: List[float] = [0.0]
+
+
+def _vt_rate_limit() -> None:
+    with _VT_RATE_LOCK:
+        now = time.monotonic()
+        wait = _VT_LAST_CALL[0] + _VT_MIN_INTERVAL - now
+        if wait > 0:
+            time.sleep(wait)
+        _VT_LAST_CALL[0] = time.monotonic()
+
+
+def _vt_get(path: str, api_key: str, params: Optional[Dict[str, Any]] = None, timeout: int = 25) -> Optional[Dict[str, Any]]:
+    """Calls a VirusTotal API v3 endpoint. Returns the parsed JSON body, or
+    None if VT answered 404 (object not found/never scanned - a normal,
+    non-error outcome here). Raises ValueError on any other failure."""
+    if not api_key:
+        raise ValueError("No VirusTotal API key configured (Custom Tools needs one - see Settings).")
+
+    query = f"?{urlencode(params)}" if params else ""
+    url = f"{_VT_BASE_URL}{path}{query}"
+    req = Request(url, headers={"accept": "application/json", "x-apikey": api_key, "User-Agent": "ReconCommandCenter/1.0"})
+
+    _vt_rate_limit()
+    try:
+        with urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+    except HTTPError as exc:
+        if exc.code == 404:
+            return None
+        try:
+            body = exc.read().decode("utf-8", errors="replace").strip()
+        except Exception:
+            body = ""
+        if exc.code == 401:
+            raise ValueError("VirusTotal rejected the API key (check Settings).") from exc
+        if exc.code == 429:
+            detail = f" {body}" if body else ""
+            raise ValueError(f"VirusTotal rate limit reached.{detail}") from exc
+        detail = f": {body}" if body else "."
+        raise ValueError(f"VirusTotal returned HTTP {exc.code}{detail}") from exc
+    except URLError as exc:
+        raise ValueError(f"Could not reach VirusTotal: {exc.reason}.") from exc
+    except Exception as exc:
+        raise ValueError(f"VirusTotal request failed: {exc}.") from exc
+
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"VirusTotal returned an unexpected (non-JSON) response: {raw[:200]!r}") from exc
+
+
+def _vt_clean_domain(value: str) -> str:
+    value = (value or "").strip().lower()
+    value = value.replace("http://", "").replace("https://", "")
+    return value.split("/")[0]
+
+
+def _vt_fmt_date(ts: Any) -> str:
+    if not ts:
+        return "unknown-date"
+    try:
+        return datetime.fromtimestamp(int(ts), tz=timezone.utc).strftime("%Y-%m-%d")
+    except Exception:
+        return str(ts)
+
+
+def _vt_url_id(url: str) -> str:
+    return base64.urlsafe_b64encode(url.encode()).decode().strip("=")
+
+
+def _vt_stats(obj: Dict[str, Any]) -> Dict[str, int]:
+    return obj.get("attributes", {}).get("last_analysis_stats", {}) or {}
+
+
+def _vt_reputation(obj: Dict[str, Any]) -> Dict[str, int]:
+    attrs = obj.get("attributes", {}) or {}
+    votes = attrs.get("total_votes", {}) or {}
+    return {
+        "reputation": attrs.get("reputation", 0),
+        "malicious_votes": votes.get("malicious", 0),
+        "harmless_votes": votes.get("harmless", 0),
+    }
+
+
+def _vt_total_detected(stats: Dict[str, int]) -> int:
+    return stats.get("malicious", 0) + stats.get("suspicious", 0)
+
+
+def _vt_total_engines(stats: Dict[str, int]) -> int:
+    return sum(stats.values()) if stats else 0
+
+
+def _vt_community_negative(obj: Dict[str, Any]) -> bool:
+    rep = _vt_reputation(obj)
+    return rep["reputation"] < 0 or rep["malicious_votes"] > 0
+
+
+def _vt_extract_ip(item: Dict[str, Any]) -> Optional[str]:
+    attrs = item.get("attributes", {})
+    if attrs.get("ip_address"):
+        return attrs.get("ip_address")
+    if attrs.get("ip"):
+        return attrs.get("ip")
+    rel = item.get("relationships", {}).get("ip_address", {}).get("data", {})
+    if rel.get("id"):
+        return rel.get("id")
+    return None
+
+
+def run_virustotal_domain_check(
+    domain: str,
+    config: Optional[Dict[str, Any]] = None,
+    limit: int = 40,
+    max_ip_lookups: int = 15,
+) -> Dict[str, Any]:
+    """Checks a domain's VirusTotal domain object, its subdomains and passive
+    DNS (resolutions) relations, and its http/https URL objects, to see if
+    the domain has ever been flagged. Mirrors a standalone script the user
+    already had; see the module docstring above for the free-tier rate
+    limiting and IP-lookup cap this version adds on top of that script."""
+    import main as m  # deferred import: avoids a circular import at module load
+    cfg = config if config is not None else m.get_config()
+    api_key = (cfg.get("virustotal_api_key") or "").strip()
+    domain = _vt_clean_domain(domain)
+
+    result: Dict[str, Any] = {
+        "input": domain,
+        "error": None,
+        "found": False,
+        "main_domain": None,
+        "subdomains_scanned": 0,
+        "subdomains_detected": [],
+        "resolutions_scanned": 0,
+        "resolutions_detected": [],
+        "ip_lookups_capped": False,
+        "url_objects": [],
+        "url_objects_skipped": False,
+        "risk": False,
+        "link": f"https://www.virustotal.com/gui/domain/{domain}/relations" if domain else None,
+    }
+    if not domain:
+        result["error"] = "A domain is required."
+        return result
+
+    try:
+        data = _vt_get(f"/domains/{domain}", api_key)
+        if not data:
+            result["error"] = "Domain not found on VirusTotal (never scanned there yet)."
+            return result
+
+        domain_obj = data.get("data", {})
+        result["found"] = True
+        domain_stats = _vt_stats(domain_obj)
+        domain_rep = _vt_reputation(domain_obj)
+        main_detected = _vt_total_detected(domain_stats)
+        main_total = _vt_total_engines(domain_stats)
+        main_negative = _vt_community_negative(domain_obj)
+        result["main_domain"] = {
+            "detected": main_detected,
+            "total": main_total,
+            "reputation": domain_rep["reputation"],
+            "malicious_votes": domain_rep["malicious_votes"],
+            "harmless_votes": domain_rep["harmless_votes"],
+            "negative": main_negative,
+        }
+
+        # Subdomains
+        sub_data = _vt_get(f"/domains/{domain}/subdomains", api_key, {"limit": limit})
+        sub_items = (sub_data or {}).get("data", [])
+        result["subdomains_scanned"] = len(sub_items)
+        for item in sub_items:
+            stats = _vt_stats(item)
+            detected = _vt_total_detected(stats)
+            if detected > 0:
+                result["subdomains_detected"].append({
+                    "name": item.get("id", "unknown-subdomain"),
+                    "detected": detected,
+                    "total": _vt_total_engines(stats),
+                })
+
+        # Passive DNS / resolutions
+        res_data = _vt_get(f"/domains/{domain}/resolutions", api_key, {"limit": limit})
+        res_items = (res_data or {}).get("data", [])
+        result["resolutions_scanned"] = len(res_items)
+        ip_cache: Dict[str, Optional[Dict[str, Any]]] = {}
+        ip_lookup_count = 0
+        for item in res_items:
+            attrs = item.get("attributes", {})
+            date = _vt_fmt_date(attrs.get("date"))
+            ip = _vt_extract_ip(item)
+            if not ip:
+                continue
+            if ip not in ip_cache:
+                if ip_lookup_count >= max_ip_lookups:
+                    result["ip_lookups_capped"] = True
+                    continue
+                ip_response = _vt_get(f"/ip_addresses/{ip}", api_key)
+                ip_cache[ip] = ip_response.get("data") if ip_response else None
+                ip_lookup_count += 1
+            ip_obj = ip_cache.get(ip)
+            if not ip_obj:
+                continue
+            stats = _vt_stats(ip_obj)
+            detected = _vt_total_detected(stats)
+            if detected > 0:
+                result["resolutions_detected"].append({
+                    "ip": ip,
+                    "date": date,
+                    "detected": detected,
+                    "total": _vt_total_engines(stats),
+                })
+
+        # URL objects (http/https) - skipped if the main domain is already
+        # flagged, to save queries (same trade-off the original script made).
+        if main_detected == 0:
+            for scheme in ("http", "https"):
+                url = f"{scheme}://{domain}/"
+                url_data = _vt_get(f"/urls/{_vt_url_id(url)}", api_key)
+                if not url_data:
+                    continue
+                url_obj = url_data.get("data", {})
+                stats = _vt_stats(url_obj)
+                rep = _vt_reputation(url_obj)
+                detected = _vt_total_detected(stats)
+                negative = _vt_community_negative(url_obj)
+                if detected > 0 or negative:
+                    result["url_objects"].append({
+                        "url": url,
+                        "detected": detected,
+                        "total": _vt_total_engines(stats),
+                        "reputation": rep["reputation"],
+                        "malicious_votes": rep["malicious_votes"],
+                        "harmless_votes": rep["harmless_votes"],
+                    })
+        else:
+            result["url_objects_skipped"] = True
+
+        result["risk"] = bool(
+            main_detected > 0
+            or result["subdomains_detected"]
+            or result["resolutions_detected"]
+            or main_negative
+            or result["url_objects"]
+        )
     except ValueError as exc:
         result["error"] = str(exc)
     return result

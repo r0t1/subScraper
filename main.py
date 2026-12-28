@@ -1819,6 +1819,7 @@ def default_config() -> Dict[str, Any]:
         "default_interval": DEFAULT_INTERVAL,
         "default_wordlist": "",
         "viewdns_api_key": "",
+        "virustotal_api_key": "",
         "skip_nikto_by_default": False,
         "enable_screenshots": True,
         "enable_amass": True,
@@ -1968,7 +1969,7 @@ def get_custom_tool_result(tool: str) -> Optional[Dict[str, Any]]:
 def get_all_custom_tool_results() -> Dict[str, Any]:
     return {
         tool: get_custom_tool_result(tool)
-        for tool in ("viewdns_reverse_ip", "viewdns_reverse_whois", "viewdns_ip_history", "viewdns_subdomains")
+        for tool in ("viewdns_reverse_ip", "viewdns_reverse_whois", "viewdns_ip_history", "viewdns_subdomains", "virustotal_domain_check")
     }
 
 
@@ -3478,6 +3479,12 @@ def update_config_settings(values: Dict[str, Any]) -> Tuple[bool, str, Dict[str,
         new_viewdns_key = str(values.get("viewdns_api_key") or "").strip()
         if cfg.get("viewdns_api_key", "") != new_viewdns_key:
             cfg["viewdns_api_key"] = new_viewdns_key
+            changed = True
+
+    if "virustotal_api_key" in values:
+        new_vt_key = str(values.get("virustotal_api_key") or "").strip()
+        if cfg.get("virustotal_api_key", "") != new_vt_key:
+            cfg["virustotal_api_key"] = new_vt_key
             changed = True
 
     if "default_interval" in values:
@@ -9974,6 +9981,9 @@ button:hover { background:#1d4ed8; }
                 </ul>
               </div>
 
+              <h4 style="margin-top: 0;">Custom Tools API Keys</h4>
+              <p class="muted">Used by the Custom Tools page, not by Amass/Subfinder enumeration below.</p>
+
               <!-- ViewDNS.info -->
               <div style="background: #050b18; border: 1px solid #1f2937; border-radius: 10px; padding: 16px; margin-bottom: 16px;">
                 <div style="display: flex; justify-content: space-between; align-items: start; margin-bottom: 8px;">
@@ -9982,12 +9992,29 @@ button:hover { background:#1d4ed8; }
                   </div>
                 </div>
                 <p style="font-size: 13px; color: var(--muted); margin: 8px 0;">
-                  Powers the Custom Tools page (Reverse IP Lookup, Reverse Whois Lookup, IP History, Subdomain Discovery).
+                  Powers the Custom Tools page's ViewDNS.info tools (Reverse IP Lookup, Reverse Whois Lookup, IP History, Subdomain Discovery).
                   <a href="https://viewdns.info/api/" target="_blank" style="color: #60a5fa; font-size: 13px;">→ Get key</a>
                 </p>
                 <label style="display: block; margin-top: 12px;">
                   <span style="font-size: 13px; color: var(--muted);">API Key:</span>
                   <input type="text" id="settings-viewdns-api-key" name="viewdns_api_key" placeholder="Enter ViewDNS.info API key" style="width: 100%; margin-top: 4px;" />
+                </label>
+              </div>
+
+              <!-- VirusTotal (Custom Tools) -->
+              <div style="background: #050b18; border: 1px solid #1f2937; border-radius: 10px; padding: 16px; margin-bottom: 16px;">
+                <div style="display: flex; justify-content: space-between; align-items: start; margin-bottom: 8px;">
+                  <div>
+                    <strong style="font-size: 15px; color: #e2e8f0;">VirusTotal (Custom Tools)</strong>
+                  </div>
+                </div>
+                <p style="font-size: 13px; color: var(--muted); margin: 8px 0;">
+                  Powers the Custom Tools page's VirusTotal Domain Check. Separate from the VirusTotal key used by Amass below - free Public API keys work, but are limited to 4 requests/minute and 500/day.
+                  <a href="https://www.virustotal.com/gui/my-apikey" target="_blank" style="color: #60a5fa; font-size: 13px;">→ Get key</a>
+                </p>
+                <label style="display: block; margin-top: 12px;">
+                  <span style="font-size: 13px; color: var(--muted);">API Key:</span>
+                  <input type="text" id="settings-virustotal-api-key" name="virustotal_api_key" placeholder="Enter VirusTotal API key" style="width: 100%; margin-top: 4px;" />
                 </label>
               </div>
 
@@ -10424,9 +10451,11 @@ button:hover { background:#1d4ed8; }
     <section class="module" data-view="customtools">
       <div class="module-header">
         <h2>Custom Tools</h2>
-        <p class="muted">OSINT lookups powered by ViewDNS.info. Needs an API key configured under Settings &gt; API Keys.</p>
+        <p class="muted">OSINT lookups powered by ViewDNS.info and VirusTotal. Needs API keys configured under Settings &gt; API Keys.</p>
       </div>
       <div class="module-body">
+
+        <h3 style="margin-top: 0; color: #fbbf24; border-bottom: 1px solid #1f2937; padding-bottom: 8px;">ViewDNS.info</h3>
 
         <div class="card" style="margin-bottom: 20px;">
           <h3>Reverse IP Lookup</h3>
@@ -10489,6 +10518,21 @@ button:hover { background:#1d4ed8; }
               <thead><tr><th>Subdomain</th><th>IP(s)</th><th>Last Resolved</th></tr></thead>
               <tbody id="vdns-subdomains-tbody"><tr><td class="muted" colspan="3">No lookup run yet.</td></tr></tbody>
             </table>
+          </div>
+        </div>
+
+        <h3 style="margin-top: 32px; color: #fbbf24; border-bottom: 1px solid #1f2937; padding-bottom: 8px;">VirusTotal</h3>
+
+        <div class="card" style="margin-bottom: 20px;">
+          <h3>VirusTotal Domain Check</h3>
+          <p class="muted">Checks whether a domain (and its subdomains, passive DNS history and http/https pages) has ever been flagged on VirusTotal. Self-throttled to stay within the free API tier's 4 requests/minute - can take a couple of minutes to finish for domains with a lot of history.</p>
+          <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 12px;">
+            <input id="vt-domaincheck-input" type="text" placeholder="example.com" style="flex: 1; min-width: 220px;" />
+            <button class="btn secondary small" id="vt-domaincheck-btn">Check</button>
+            <span class="muted" id="vt-domaincheck-meta"></span>
+          </div>
+          <div id="vt-domaincheck-results">
+            <p class="muted">No check run yet.</p>
           </div>
         </div>
 
@@ -10800,6 +10844,7 @@ let latestQueuedJobs = [];
 const settingsForm = document.getElementById('settings-form');
 const settingsWordlist = document.getElementById('settings-wordlist');
 const settingsViewdnsApiKey = document.getElementById('settings-viewdns-api-key');
+const settingsVirustotalApiKey = document.getElementById('settings-virustotal-api-key');
 const settingsInterval = document.getElementById('settings-interval');
 const settingsWildcardTlds = document.getElementById('settings-wildcard-tlds');
 const settingsSkipNikto = document.getElementById('settings-skip-nikto');
@@ -15013,6 +15058,7 @@ function renderSettings(config, tools) {
   if (!settingsFormDirty) {
     settingsWordlist.value = config.default_wordlist || '';
     if (settingsViewdnsApiKey) settingsViewdnsApiKey.value = config.viewdns_api_key || '';
+    if (settingsVirustotalApiKey) settingsVirustotalApiKey.value = config.virustotal_api_key || '';
     settingsInterval.value = config.default_interval || 30;
     settingsWildcardTlds.value = (config.wildcard_tlds || []).join(', ');
     settingsSkipNikto.checked = !!config.skip_nikto_by_default;
@@ -15263,6 +15309,7 @@ if (settingsForm) {
       const payload = {
         default_wordlist: settingsWordlist ? settingsWordlist.value : '',
         viewdns_api_key: settingsViewdnsApiKey ? settingsViewdnsApiKey.value : '',
+        virustotal_api_key: settingsVirustotalApiKey ? settingsVirustotalApiKey.value : '',
         default_interval: settingsInterval ? settingsInterval.value : '',
         wildcard_tlds: settingsWildcardTlds ? settingsWildcardTlds.value : '',
         skip_nikto_by_default: settingsSkipNikto ? settingsSkipNikto.checked : false,
@@ -16337,6 +16384,7 @@ window.addEventListener('hashchange', () => {
       const data = await resp.json();
       const results = (data && data.results) || {};
       customTools.forEach(tool => renderCustomTool(tool, results[tool.key]));
+      renderVirusTotal(results.virustotal_domain_check);
     } catch (err) {
       // Quiet background refresh - leave existing content in place on failure.
     }
@@ -16375,6 +16423,105 @@ window.addEventListener('hashchange', () => {
       }
     });
   });
+
+  // --- VirusTotal Domain Check (richer result shape, rendered separately
+  // from the generic table-based tools above) ---
+  function vtBadge(text, tone) {
+    const colors = { bad: '#dc2626', good: '#16a34a', warn: '#f59e0b' };
+    const bg = colors[tone] || colors.good;
+    return `<span class="mailsec-badge" style="background:${bg}; color:#fff;">${escapeHtml(text)}</span>`;
+  }
+
+  function renderVirusTotal(entry) {
+    const container = document.getElementById('vt-domaincheck-results');
+    const meta = document.getElementById('vt-domaincheck-meta');
+    if (!container) return;
+    if (!entry || !entry.data) {
+      container.innerHTML = '<p class="muted">No check run yet.</p>';
+      if (meta) meta.textContent = '';
+      return;
+    }
+    const data = entry.data;
+    const checkedText = entry.updated_at ? `Last checked: ${new Date(entry.updated_at).toLocaleString()}` : '';
+    if (meta) meta.textContent = checkedText;
+
+    if (data.error && !data.found) {
+      container.innerHTML = `<p class="muted">${escapeHtml(data.error)}</p>`;
+      return;
+    }
+    if (data.error) {
+      container.innerHTML = `<p class="muted">Error: ${escapeHtml(data.error)}</p>`;
+      return;
+    }
+
+    const md = data.main_domain || {};
+    const parts = [];
+
+    parts.push(`<div style="margin-bottom: 12px;">${data.risk ? vtBadge('RISK SIGNALS FOUND', 'bad') : vtBadge('NO RISK SIGNALS', 'good')}</div>`);
+
+    parts.push(`<table class="targets-table" style="margin-bottom: 12px;"><thead><tr><th>Item</th><th>Type</th><th>Detections</th><th>Notes</th></tr></thead><tbody>`);
+    parts.push(`<tr><td>${escapeHtml(data.input)}</td><td>Main domain</td><td>${md.detected || 0}/${md.total || 0}</td><td>${md.negative ? vtBadge('Community flagged', 'warn') : '—'}</td></tr>`);
+    (data.subdomains_detected || []).forEach(s => {
+      parts.push(`<tr><td>${escapeHtml(s.name)}</td><td>Subdomain</td><td>${s.detected}/${s.total}</td><td>—</td></tr>`);
+    });
+    (data.resolutions_detected || []).forEach(r => {
+      parts.push(`<tr><td>${escapeHtml(r.ip)}</td><td>Passive DNS IP (${escapeHtml(r.date)})</td><td>${r.detected}/${r.total}</td><td>—</td></tr>`);
+    });
+    (data.url_objects || []).forEach(u => {
+      const note = u.detected > 0 ? '' : (u.malicious_votes > 0 || u.reputation < 0 ? vtBadge('Community flagged', 'warn') : '—');
+      parts.push(`<tr><td>${escapeHtml(u.url)}</td><td>URL</td><td>${u.detected}/${u.total}</td><td>${note}</td></tr>`);
+    });
+    parts.push(`</tbody></table>`);
+
+    const metaBits = [];
+    metaBits.push(`${data.subdomains_scanned || 0} subdomain(s) scanned`);
+    metaBits.push(`${data.resolutions_scanned || 0} passive DNS record(s) scanned`);
+    if (data.ip_lookups_capped) metaBits.push('IP reputation lookups capped to save API quota');
+    if (data.url_objects_skipped) metaBits.push('URL checks skipped (main domain already flagged)');
+    parts.push(`<p class="muted" style="margin-bottom: 8px;">${metaBits.join(' · ')}</p>`);
+
+    if (data.link) {
+      parts.push(`<a href="${escapeHtml(data.link)}" target="_blank" style="color: #60a5fa; font-size: 13px;">→ View on VirusTotal</a>`);
+    }
+
+    container.innerHTML = parts.join('');
+  }
+
+  (function () {
+    const btn = document.getElementById('vt-domaincheck-btn');
+    const input = document.getElementById('vt-domaincheck-input');
+    if (!btn || !input) return;
+    btn.addEventListener('click', async () => {
+      const value = input.value.trim();
+      if (!value) { input.focus(); return; }
+      const orig = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = 'Running…';
+      try {
+        const resp = await fetch('/api/customtools/virustotal', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ domain: value }),
+        });
+        const data = await resp.json();
+        if (!data.success) {
+          btn.textContent = 'Error';
+          setTimeout(() => { btn.textContent = orig; btn.disabled = false; }, 4000);
+          return;
+        }
+        const meta = document.getElementById('vt-domaincheck-meta');
+        if (meta) meta.textContent = 'Running (can take a couple of minutes) - this page will show the result next time you reload it.';
+        setTimeout(() => {
+          btn.textContent = orig;
+          btn.disabled = false;
+          loadCustomToolsResults();
+        }, 4000);
+      } catch (err) {
+        btn.textContent = 'Error';
+        setTimeout(() => { btn.textContent = orig; btn.disabled = false; }, 4000);
+      }
+    });
+  })();
 
   // Expose function so setView() can trigger it
   window.loadCustomToolsView = function () {
@@ -21417,6 +21564,7 @@ form.addEventListener('submit', async (e) => {
             "/api/customtools/reverse-whois",
             "/api/customtools/ip-history",
             "/api/customtools/subdomains",
+            "/api/customtools/virustotal",
         }
         if self.path not in allowed:
             self.send_error(HTTPStatus.NOT_FOUND, "Not Found")
@@ -21706,6 +21854,28 @@ form.addEventListener('submit', async (e) => {
 
             threading.Thread(target=_viewdns_subdomains_async, name="viewdns-subdomains", daemon=True).start()
             self._send_json({"success": True, "message": f"Subdomain Discovery started for {domain}. Refresh in a moment."})
+            return
+
+        # Custom Tools page (VirusTotal domain check). Standalone - not tied
+        # to any target. Can take a while (up to a few minutes) because it
+        # self-throttles to stay within VirusTotal's free-tier rate limit.
+        if self.path == "/api/customtools/virustotal":
+            domain = (payload.get("domain") or "").strip().lower()
+            if not domain:
+                self._send_json({"success": False, "message": "A domain is required."}, status=HTTPStatus.BAD_REQUEST)
+                return
+            cfg = get_config()
+
+            def _virustotal_async() -> None:
+                try:
+                    result = custom_checks.run_virustotal_domain_check(domain, cfg)
+                except Exception as exc:
+                    result = {"input": domain, "error": f"Lookup failed: {exc}", "found": False, "main_domain": None,
+                              "subdomains_detected": [], "resolutions_detected": [], "url_objects": [], "risk": False}
+                save_custom_tool_result("virustotal_domain_check", domain, result)
+
+            threading.Thread(target=_virustotal_async, name="virustotal-domain-check", daemon=True).start()
+            self._send_json({"success": True, "message": f"VirusTotal check started for {domain}. This can take a couple of minutes due to free-tier rate limits - refresh later."})
             return
 
         if self.path == "/api/monitors":
