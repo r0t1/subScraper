@@ -11,6 +11,7 @@ function that takes (domain, config, job_domain), writes its result into the
 target's state under its own key, and returns that result dict.
 """
 import base64
+import html
 import json
 import re
 import subprocess
@@ -19,7 +20,7 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urljoin
 from urllib.request import Request, urlopen
 
 
@@ -1053,3 +1054,127 @@ def run_virustotal_domain_check(
     except ValueError as exc:
         result["error"] = str(exc)
     return result
+
+
+# ---------------------------------------------------------------------------
+# Ransomware Monitoring (ransomfeed.it "Lista Rivendicazioni" / claims list)
+# ---------------------------------------------------------------------------
+#
+# ransomfeed.it's country-list page (e.g.
+# https://www.ransomfeed.it/?page=stats&subpage=country-list&country=Portugal&y=0)
+# ships with an EMPTY table - the real rows are filled in client-side by a
+# JS call to the page's own internal AJAX endpoint (same URL, plus
+# &ajax=1&offset=&limit=&q=). That endpoint returns a bare HTML fragment
+# (meant to be spliced into an existing <tbody>, not a full page), so a
+# browser loading it directly drops the stray <tr>/<td> wrapper tags per
+# normal HTML-parsing rules and only the inline <a>/<span> content survives
+# - which is also why a plain page fetch (no JS) of the *outer* page looks
+# empty. Fetching this inner endpoint directly (no JS needed) is what
+# actually works. Confirmed via a real browser's network tab + DOM
+# inspection while reviewing the live page.
+#
+# y=0 means "all years" (matches the site's own "Anno 0" label - the
+# unfiltered view spans several years of history in one response).
+
+_RANSOMFEED_BASE_URL = "https://www.ransomfeed.it/"
+
+# Deliberately does not require <tr>/<td> wrapper tags around the fields
+# (see note above) - it just looks for the distinctive sequence of an id,
+# a date, a victim link and a group badge, in order, wherever they appear.
+# The ".*?" gaps (lazy, DOTALL) tolerate whatever tags/whitespace sit
+# between the fields (e.g. "</td><td>") without depending on their exact
+# shape.
+_RANSOMFEED_ROW_RE = re.compile(
+    r'(\d+).*?'                                  # id_post
+    r'(\d{2}\.\d{2}\.\d{4}\s+\d{2}:\d{2}).*?'    # "DD.MM.YYYY HH:MM"
+    r'<a[^>]*href="([^"]*)"[^>]*>(.*?)</a>.*?'   # victim name + link
+    r'<span[^>]*>(.*?)</span>',                  # ransomware group badge
+    re.S,
+)
+
+
+def _ransomfeed_strip_tags(text: str) -> str:
+    return html.unescape(re.sub(r"<[^>]+>", "", text or "")).strip()
+
+
+def _ransomfeed_parse_date(raw: str) -> Optional[str]:
+    try:
+        dt = datetime.strptime(raw.strip(), "%d.%m.%Y %H:%M")
+        return dt.replace(tzinfo=timezone.utc).isoformat()
+    except Exception:
+        return None
+
+
+def _ransomfeed_parse_page(html_text: str) -> List[Dict[str, Any]]:
+    rows: List[Dict[str, Any]] = []
+    for match in _RANSOMFEED_ROW_RE.finditer(html_text or ""):
+        id_post_raw, date_raw, href_raw, victim_raw, group_raw = match.groups()
+        try:
+            id_post = int(id_post_raw)
+        except ValueError:
+            continue
+        href = html.unescape((href_raw or "").strip())
+        detail_url = urljoin(_RANSOMFEED_BASE_URL, href) if href else None
+        date_clean = date_raw.strip()
+        rows.append({
+            "id_post": id_post,
+            "victim": _ransomfeed_strip_tags(victim_raw),
+            "group": _ransomfeed_strip_tags(group_raw),
+            "detected_at": date_clean,
+            "detected_at_iso": _ransomfeed_parse_date(date_clean),
+            "detail_url": detail_url,
+        })
+    return rows
+
+
+def fetch_ransomfeed_country_list(
+    country: str = "Portugal",
+    year: int = 0,
+    page_size: int = 100,
+    max_pages: int = 10,
+    timeout: int = 20,
+) -> List[Dict[str, Any]]:
+    """
+    Fetches the full claims list for a country from ransomfeed.it's internal
+    AJAX endpoint, paging with offset/limit until a short page is returned.
+    No API key or session/cookies needed - the endpoint is public and
+    stateless.
+    """
+    all_rows: List[Dict[str, Any]] = []
+    seen_ids = set()
+    offset = 0
+    for _ in range(max_pages):
+        params = {
+            "page": "stats",
+            "subpage": "country-list",
+            "ajax": "1",
+            "country": country,
+            "y": year,
+            "offset": offset,
+            "limit": page_size,
+            "q": "",
+        }
+        url = f"{_RANSOMFEED_BASE_URL}?{urlencode(params)}"
+        req = Request(url, headers={"User-Agent": "ReconCommandCenter/1.0", "Accept": "text/html"})
+        with urlopen(req, timeout=timeout) as resp:
+            data = resp.read()
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            text = data.decode("latin-1", errors="ignore")
+
+        page_rows = _ransomfeed_parse_page(text)
+        if not page_rows:
+            break
+
+        for row in page_rows:
+            if row["id_post"] in seen_ids:
+                continue
+            seen_ids.add(row["id_post"])
+            all_rows.append(row)
+
+        if len(page_rows) < page_size:
+            break
+        offset += page_size
+
+    return all_rows

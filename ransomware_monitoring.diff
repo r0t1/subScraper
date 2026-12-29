@@ -1,0 +1,393 @@
+diff --git a/custom_checks.py b/custom_checks.py
+index b0d1f7c..dda7b8d 100644
+--- a/custom_checks.py
++++ b/custom_checks.py
+@@ -11,6 +11,7 @@ function that takes (domain, config, job_domain), writes its result into the
+ target's state under its own key, and returns that result dict.
+ """
+ import base64
++import html
+ import json
+ import re
+ import subprocess
+@@ -19,7 +20,7 @@ import time
+ from datetime import datetime, timezone
+ from typing import Any, Dict, List, Optional, Tuple
+ from urllib.error import HTTPError, URLError
+-from urllib.parse import urlencode
++from urllib.parse import urlencode, urljoin
+ from urllib.request import Request, urlopen
+ 
+ 
+@@ -1053,3 +1054,127 @@ def run_virustotal_domain_check(
+     except ValueError as exc:
+         result["error"] = str(exc)
+     return result
++
++
++# ---------------------------------------------------------------------------
++# Ransomware Monitoring (ransomfeed.it "Lista Rivendicazioni" / claims list)
++# ---------------------------------------------------------------------------
++#
++# ransomfeed.it's country-list page (e.g.
++# https://www.ransomfeed.it/?page=stats&subpage=country-list&country=Portugal&y=0)
++# ships with an EMPTY table - the real rows are filled in client-side by a
++# JS call to the page's own internal AJAX endpoint (same URL, plus
++# &ajax=1&offset=&limit=&q=). That endpoint returns a bare HTML fragment
++# (meant to be spliced into an existing <tbody>, not a full page), so a
++# browser loading it directly drops the stray <tr>/<td> wrapper tags per
++# normal HTML-parsing rules and only the inline <a>/<span> content survives
++# - which is also why a plain page fetch (no JS) of the *outer* page looks
++# empty. Fetching this inner endpoint directly (no JS needed) is what
++# actually works. Confirmed via a real browser's network tab + DOM
++# inspection while reviewing the live page.
++#
++# y=0 means "all years" (matches the site's own "Anno 0" label - the
++# unfiltered view spans several years of history in one response).
++
++_RANSOMFEED_BASE_URL = "https://www.ransomfeed.it/"
++
++# Deliberately does not require <tr>/<td> wrapper tags around the fields
++# (see note above) - it just looks for the distinctive sequence of an id,
++# a date, a victim link and a group badge, in order, wherever they appear.
++# The ".*?" gaps (lazy, DOTALL) tolerate whatever tags/whitespace sit
++# between the fields (e.g. "</td><td>") without depending on their exact
++# shape.
++_RANSOMFEED_ROW_RE = re.compile(
++    r'(\d+).*?'                                  # id_post
++    r'(\d{2}\.\d{2}\.\d{4}\s+\d{2}:\d{2}).*?'    # "DD.MM.YYYY HH:MM"
++    r'<a[^>]*href="([^"]*)"[^>]*>(.*?)</a>.*?'   # victim name + link
++    r'<span[^>]*>(.*?)</span>',                  # ransomware group badge
++    re.S,
++)
++
++
++def _ransomfeed_strip_tags(text: str) -> str:
++    return html.unescape(re.sub(r"<[^>]+>", "", text or "")).strip()
++
++
++def _ransomfeed_parse_date(raw: str) -> Optional[str]:
++    try:
++        dt = datetime.strptime(raw.strip(), "%d.%m.%Y %H:%M")
++        return dt.replace(tzinfo=timezone.utc).isoformat()
++    except Exception:
++        return None
++
++
++def _ransomfeed_parse_page(html_text: str) -> List[Dict[str, Any]]:
++    rows: List[Dict[str, Any]] = []
++    for match in _RANSOMFEED_ROW_RE.finditer(html_text or ""):
++        id_post_raw, date_raw, href_raw, victim_raw, group_raw = match.groups()
++        try:
++            id_post = int(id_post_raw)
++        except ValueError:
++            continue
++        href = html.unescape((href_raw or "").strip())
++        detail_url = urljoin(_RANSOMFEED_BASE_URL, href) if href else None
++        date_clean = date_raw.strip()
++        rows.append({
++            "id_post": id_post,
++            "victim": _ransomfeed_strip_tags(victim_raw),
++            "group": _ransomfeed_strip_tags(group_raw),
++            "detected_at": date_clean,
++            "detected_at_iso": _ransomfeed_parse_date(date_clean),
++            "detail_url": detail_url,
++        })
++    return rows
++
++
++def fetch_ransomfeed_country_list(
++    country: str = "Portugal",
++    year: int = 0,
++    page_size: int = 100,
++    max_pages: int = 10,
++    timeout: int = 20,
++) -> List[Dict[str, Any]]:
++    """
++    Fetches the full claims list for a country from ransomfeed.it's internal
++    AJAX endpoint, paging with offset/limit until a short page is returned.
++    No API key or session/cookies needed - the endpoint is public and
++    stateless.
++    """
++    all_rows: List[Dict[str, Any]] = []
++    seen_ids = set()
++    offset = 0
++    for _ in range(max_pages):
++        params = {
++            "page": "stats",
++            "subpage": "country-list",
++            "ajax": "1",
++            "country": country,
++            "y": year,
++            "offset": offset,
++            "limit": page_size,
++            "q": "",
++        }
++        url = f"{_RANSOMFEED_BASE_URL}?{urlencode(params)}"
++        req = Request(url, headers={"User-Agent": "ReconCommandCenter/1.0", "Accept": "text/html"})
++        with urlopen(req, timeout=timeout) as resp:
++            data = resp.read()
++        try:
++            text = data.decode("utf-8")
++        except UnicodeDecodeError:
++            text = data.decode("latin-1", errors="ignore")
++
++        page_rows = _ransomfeed_parse_page(text)
++        if not page_rows:
++            break
++
++        for row in page_rows:
++            if row["id_post"] in seen_ids:
++                continue
++            seen_ids.add(row["id_post"])
++            all_rows.append(row)
++
++        if len(page_rows) < page_size:
++            break
++        offset += page_size
++
++    return all_rows
+diff --git a/main.py b/main.py
+index e636912..9c2f9d0 100644
+--- a/main.py
++++ b/main.py
+@@ -695,6 +695,29 @@ def init_database() -> None:
+         )
+     """)
+ 
++    # Ransomware Monitoring - victims list scraped from ransomfeed.it's
++    # country claims list. Standalone, persistent (keeps full history, never
++    # overwritten): one row per ransomfeed post id, inserted once on first
++    # sighting and left alone afterwards (id_post is ransomfeed's own stable
++    # identifier for that claim, independent of the "Data Rilevamento"
++    # column, which can occasionally be backdated).
++    cursor.execute("""
++        CREATE TABLE IF NOT EXISTS ransomware_victims (
++            id_post INTEGER PRIMARY KEY,
++            victim TEXT NOT NULL,
++            group_name TEXT NOT NULL,
++            detected_at TEXT NOT NULL,
++            detected_at_iso TEXT,
++            detail_url TEXT,
++            first_seen_at TEXT NOT NULL
++        )
++    """)
++
++    cursor.execute("""
++        CREATE INDEX IF NOT EXISTS idx_ransomware_victims_detected_at_iso
++        ON ransomware_victims(detected_at_iso DESC)
++    """)
++
+     # Monitors table
+     cursor.execute("""
+         CREATE TABLE IF NOT EXISTS monitors (
+@@ -1984,6 +2007,72 @@ def save_custom_tool_result(tool: str, input_value: str, data: Dict[str, Any]) -
+     db.commit()
+ 
+ 
++# Ransomware Monitoring (ransomfeed.it claims list) - standalone, persistent
++# history. Unlike custom_tool_results above, rows here are never overwritten:
++# each ransomfeed post id is inserted once, the first time it's seen, and
++# kept forever after that (so the table also doubles as our own local
++# archive, independent of ransomfeed.it staying up).
++def get_ransomware_victims(limit: int = 1000) -> List[Dict[str, Any]]:
++    db = get_db()
++    cursor = db.cursor()
++    cursor.execute(
++        """
++        SELECT id_post, victim, group_name, detected_at, detected_at_iso, detail_url, first_seen_at
++        FROM ransomware_victims
++        ORDER BY COALESCE(detected_at_iso, '') DESC, id_post DESC
++        LIMIT ?
++        """,
++        (limit,),
++    )
++    return [
++        {
++            "id_post": row[0],
++            "victim": row[1],
++            "group": row[2],
++            "detected_at": row[3],
++            "detected_at_iso": row[4],
++            "detail_url": row[5],
++            "first_seen_at": row[6],
++        }
++        for row in cursor.fetchall()
++    ]
++
++
++def upsert_ransomware_victims(entries: List[Dict[str, Any]]) -> int:
++    """
++    Inserts any entries whose id_post isn't already known. Existing rows are
++    left untouched (first_seen_at never changes). Returns how many were new
++    in this run, so the caller can surface "N new victims found".
++    """
++    if not entries:
++        return 0
++    db = get_db()
++    cursor = db.cursor()
++    now = datetime.now(timezone.utc).isoformat()
++    new_count = 0
++    for entry in entries:
++        cursor.execute(
++            """
++            INSERT OR IGNORE INTO ransomware_victims
++                (id_post, victim, group_name, detected_at, detected_at_iso, detail_url, first_seen_at)
++            VALUES (?, ?, ?, ?, ?, ?, ?)
++            """,
++            (
++                entry.get("id_post"),
++                entry.get("victim", ""),
++                entry.get("group", ""),
++                entry.get("detected_at", ""),
++                entry.get("detected_at_iso"),
++                entry.get("detail_url"),
++                now,
++            ),
++        )
++        if cursor.rowcount:
++            new_count += 1
++    db.commit()
++    return new_count
++
++
+ def list_monitors(limit_entries: int = MAX_MONITOR_ENTRIES) -> List[Dict[str, Any]]:
+     with MONITOR_LOCK:
+         monitors = []
+@@ -9519,6 +9608,7 @@ button:hover { background:#1d4ed8; }
+       <a class="nav-link" data-view="settings" href="#settings">Settings</a>
+       <a class="nav-link" data-view="database" href="#database">Database</a>
+       <a class="nav-link" data-view="customtools" href="#customtools">Custom Tools</a>
++      <a class="nav-link" data-view="ransomwaremonitoring" href="#ransomwaremonitoring">Ransomware Monitoring</a>
+       <a class="nav-link" data-view="howto" href="#howto">How to use this tool</a>
+       <a class="nav-link" data-view="guide" href="#guide">User Guide</a>
+     </nav>
+@@ -10539,6 +10629,30 @@ button:hover { background:#1d4ed8; }
+       </div>
+     </section>
+ 
++    <section class="module" data-view="ransomwaremonitoring">
++      <div class="module-header">
++        <h2>Ransomware Monitoring</h2>
++        <p class="muted">Tracks ransomware leak-site claims against Portuguese victims, sourced from ransomfeed.it's public claims list. Re-syncs automatically every time you open this page and keeps a permanent local history - nothing is ever removed, even if ransomfeed.it later changes or goes offline.</p>
++      </div>
++      <div class="module-body">
++        <div class="card">
++          <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 12px;">
++            <h3 style="margin: 0;">Victims - Portugal</h3>
++            <div style="display: flex; align-items: center; gap: 10px;">
++              <span class="muted" id="ransomware-meta"></span>
++              <button class="btn secondary small" id="ransomware-refresh-btn" type="button">Refresh now</button>
++            </div>
++          </div>
++          <div class="table-wrapper" style="overflow-x: auto;">
++            <table class="targets-table">
++              <thead><tr><th>Date</th><th>Victim</th><th>Group</th></tr></thead>
++              <tbody id="ransomware-tbody"><tr><td class="muted" colspan="3">Loading…</td></tr></tbody>
++            </table>
++          </div>
++        </div>
++      </div>
++    </section>
++
+     <section class="module" data-view="howto">
+       <div class="module-header">
+         <h2>How to use this tool</h2>
+@@ -10787,6 +10901,10 @@ function setView(target) {
+   if (next === 'customtools' && typeof loadCustomToolsView === 'function') {
+     loadCustomToolsView();
+   }
++  // Re-sync Ransomware Monitoring (live fetch + diff) every time this view is opened
++  if (next === 'ransomwaremonitoring' && typeof loadRansomwareMonitoringView === 'function') {
++    loadRansomwareMonitoringView();
++  }
+ }
+ navLinks.forEach(link => {
+   link.addEventListener('click', (event) => {
+@@ -16535,6 +16653,59 @@ window.addEventListener('hashchange', () => {
+ })();
+ // ================== END CUSTOM TOOLS ==================
+ 
++// ================== RANSOMWARE MONITORING (ransomfeed.it) ==================
++(function () {
++  const tbody = document.getElementById('ransomware-tbody');
++  const meta = document.getElementById('ransomware-meta');
++  const refreshBtn = document.getElementById('ransomware-refresh-btn');
++  if (!tbody) return;
++
++  function renderVictims(data) {
++    const victims = (data && data.victims) || [];
++    if (!victims.length) {
++      tbody.innerHTML = '<tr><td class="muted" colspan="3">No victims recorded yet.</td></tr>';
++    } else {
++      tbody.innerHTML = victims.map(v =>
++        `<tr><td>${escapeHtml(v.detected_at || '—')}</td><td>${v.detail_url ? `<a href="${escapeHtml(v.detail_url)}" target="_blank">${escapeHtml(v.victim || '—')}</a>` : escapeHtml(v.victim || '—')}</td><td><span class="mailsec-badge" style="background:#334155; color:#e2e8f0;">${escapeHtml(v.group || '—')}</span></td></tr>`
++      ).join('');
++    }
++    if (meta) {
++      const bits = [`${victims.length} victim(s) on file`];
++      if (data && data.new_count) bits.push(`${data.new_count} new since last sync`);
++      if (data && data.sync_error) bits.push(`Sync error: ${data.sync_error}`);
++      if (data && data.synced_at) bits.push(`Last synced: ${new Date(data.synced_at).toLocaleString()}`);
++      meta.textContent = bits.join(' · ');
++    }
++  }
++
++  async function loadRansomware() {
++    if (meta) meta.textContent = 'Syncing…';
++    try {
++      const resp = await fetch('/api/ransomware/victims');
++      const data = await resp.json();
++      renderVictims(data);
++    } catch (err) {
++      if (meta) meta.textContent = 'Sync failed - leaving previous results in place.';
++    }
++  }
++
++  if (refreshBtn) {
++    refreshBtn.addEventListener('click', () => {
++      refreshBtn.disabled = true;
++      loadRansomware().finally(() => { refreshBtn.disabled = false; });
++    });
++  }
++
++  // Expose function so setView() can trigger it
++  window.loadRansomwareMonitoringView = loadRansomware;
++
++  // Also load immediately if hash is already #ransomwaremonitoring on page load
++  if (getCurrentView() === 'ransomwaremonitoring') {
++    loadRansomware();
++  }
++})();
++// ================== END RANSOMWARE MONITORING ==================
++
+ </script>
+ </body>
+ </html>
+@@ -21004,6 +21175,26 @@ form.addEventListener('submit', async (e) => {
+         if self.path == "/api/customtools":
+             self._send_json({"results": get_all_custom_tool_results()})
+             return
++        if self.path == "/api/ransomware/victims":
++            # Live sync on every visit (fast - a handful of lightweight,
++            # unauthenticated HTTP calls to ransomfeed.it, no rate limiting
++            # needed unlike the Custom Tools external APIs), then return the
++            # full known list plus how many were new in this sync so the
++            # frontend can call them out.
++            new_count = 0
++            sync_error = None
++            try:
++                fetched = custom_checks.fetch_ransomfeed_country_list("Portugal", year=0)
++                new_count = upsert_ransomware_victims(fetched)
++            except Exception as exc:
++                sync_error = str(exc)
++            self._send_json({
++                "victims": get_ransomware_victims(),
++                "new_count": new_count,
++                "synced_at": datetime.now(timezone.utc).isoformat(),
++                "sync_error": sync_error,
++            })
++            return
+         if self.path == "/api/workers":
+             # OPTIMIZATION: Workers endpoint for real-time updates (never cached)
+             # Workers dashboard needs live data, not cached state

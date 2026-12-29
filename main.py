@@ -695,6 +695,29 @@ def init_database() -> None:
         )
     """)
 
+    # Ransomware Monitoring - victims list scraped from ransomfeed.it's
+    # country claims list. Standalone, persistent (keeps full history, never
+    # overwritten): one row per ransomfeed post id, inserted once on first
+    # sighting and left alone afterwards (id_post is ransomfeed's own stable
+    # identifier for that claim, independent of the "Data Rilevamento"
+    # column, which can occasionally be backdated).
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS ransomware_victims (
+            id_post INTEGER PRIMARY KEY,
+            victim TEXT NOT NULL,
+            group_name TEXT NOT NULL,
+            detected_at TEXT NOT NULL,
+            detected_at_iso TEXT,
+            detail_url TEXT,
+            first_seen_at TEXT NOT NULL
+        )
+    """)
+
+    cursor.execute("""
+        CREATE INDEX IF NOT EXISTS idx_ransomware_victims_detected_at_iso
+        ON ransomware_victims(detected_at_iso DESC)
+    """)
+
     # Monitors table
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS monitors (
@@ -1982,6 +2005,72 @@ def save_custom_tool_result(tool: str, input_value: str, data: Dict[str, Any]) -
         (tool, input_value, json.dumps(data), now)
     )
     db.commit()
+
+
+# Ransomware Monitoring (ransomfeed.it claims list) - standalone, persistent
+# history. Unlike custom_tool_results above, rows here are never overwritten:
+# each ransomfeed post id is inserted once, the first time it's seen, and
+# kept forever after that (so the table also doubles as our own local
+# archive, independent of ransomfeed.it staying up).
+def get_ransomware_victims(limit: int = 1000) -> List[Dict[str, Any]]:
+    db = get_db()
+    cursor = db.cursor()
+    cursor.execute(
+        """
+        SELECT id_post, victim, group_name, detected_at, detected_at_iso, detail_url, first_seen_at
+        FROM ransomware_victims
+        ORDER BY COALESCE(detected_at_iso, '') DESC, id_post DESC
+        LIMIT ?
+        """,
+        (limit,),
+    )
+    return [
+        {
+            "id_post": row[0],
+            "victim": row[1],
+            "group": row[2],
+            "detected_at": row[3],
+            "detected_at_iso": row[4],
+            "detail_url": row[5],
+            "first_seen_at": row[6],
+        }
+        for row in cursor.fetchall()
+    ]
+
+
+def upsert_ransomware_victims(entries: List[Dict[str, Any]]) -> int:
+    """
+    Inserts any entries whose id_post isn't already known. Existing rows are
+    left untouched (first_seen_at never changes). Returns how many were new
+    in this run, so the caller can surface "N new victims found".
+    """
+    if not entries:
+        return 0
+    db = get_db()
+    cursor = db.cursor()
+    now = datetime.now(timezone.utc).isoformat()
+    new_count = 0
+    for entry in entries:
+        cursor.execute(
+            """
+            INSERT OR IGNORE INTO ransomware_victims
+                (id_post, victim, group_name, detected_at, detected_at_iso, detail_url, first_seen_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                entry.get("id_post"),
+                entry.get("victim", ""),
+                entry.get("group", ""),
+                entry.get("detected_at", ""),
+                entry.get("detected_at_iso"),
+                entry.get("detail_url"),
+                now,
+            ),
+        )
+        if cursor.rowcount:
+            new_count += 1
+    db.commit()
+    return new_count
 
 
 def list_monitors(limit_entries: int = MAX_MONITOR_ENTRIES) -> List[Dict[str, Any]]:
@@ -9519,6 +9608,7 @@ button:hover { background:#1d4ed8; }
       <a class="nav-link" data-view="settings" href="#settings">Settings</a>
       <a class="nav-link" data-view="database" href="#database">Database</a>
       <a class="nav-link" data-view="customtools" href="#customtools">Custom Tools</a>
+      <a class="nav-link" data-view="ransomwaremonitoring" href="#ransomwaremonitoring">Ransomware Monitoring</a>
       <a class="nav-link" data-view="howto" href="#howto">How to use this tool</a>
       <a class="nav-link" data-view="guide" href="#guide">User Guide</a>
     </nav>
@@ -10539,6 +10629,30 @@ button:hover { background:#1d4ed8; }
       </div>
     </section>
 
+    <section class="module" data-view="ransomwaremonitoring">
+      <div class="module-header">
+        <h2>Ransomware Monitoring</h2>
+        <p class="muted">Tracks ransomware leak-site claims against Portuguese victims, sourced from ransomfeed.it's public claims list. Re-syncs automatically every time you open this page and keeps a permanent local history - nothing is ever removed, even if ransomfeed.it later changes or goes offline.</p>
+      </div>
+      <div class="module-body">
+        <div class="card">
+          <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 12px;">
+            <h3 style="margin: 0;">Victims - Portugal</h3>
+            <div style="display: flex; align-items: center; gap: 10px;">
+              <span class="muted" id="ransomware-meta"></span>
+              <button class="btn secondary small" id="ransomware-refresh-btn" type="button">Refresh now</button>
+            </div>
+          </div>
+          <div class="table-wrapper" style="overflow-x: auto;">
+            <table class="targets-table">
+              <thead><tr><th>Date</th><th>Victim</th><th>Group</th></tr></thead>
+              <tbody id="ransomware-tbody"><tr><td class="muted" colspan="3">Loading…</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
     <section class="module" data-view="howto">
       <div class="module-header">
         <h2>How to use this tool</h2>
@@ -10786,6 +10900,10 @@ function setView(target) {
   // Refresh Custom Tools results when switching to that view
   if (next === 'customtools' && typeof loadCustomToolsView === 'function') {
     loadCustomToolsView();
+  }
+  // Re-sync Ransomware Monitoring (live fetch + diff) every time this view is opened
+  if (next === 'ransomwaremonitoring' && typeof loadRansomwareMonitoringView === 'function') {
+    loadRansomwareMonitoringView();
   }
 }
 navLinks.forEach(link => {
@@ -16535,6 +16653,59 @@ window.addEventListener('hashchange', () => {
 })();
 // ================== END CUSTOM TOOLS ==================
 
+// ================== RANSOMWARE MONITORING (ransomfeed.it) ==================
+(function () {
+  const tbody = document.getElementById('ransomware-tbody');
+  const meta = document.getElementById('ransomware-meta');
+  const refreshBtn = document.getElementById('ransomware-refresh-btn');
+  if (!tbody) return;
+
+  function renderVictims(data) {
+    const victims = (data && data.victims) || [];
+    if (!victims.length) {
+      tbody.innerHTML = '<tr><td class="muted" colspan="3">No victims recorded yet.</td></tr>';
+    } else {
+      tbody.innerHTML = victims.map(v =>
+        `<tr><td>${escapeHtml(v.detected_at || '—')}</td><td>${v.detail_url ? `<a href="${escapeHtml(v.detail_url)}" target="_blank">${escapeHtml(v.victim || '—')}</a>` : escapeHtml(v.victim || '—')}</td><td><span class="mailsec-badge" style="background:#334155; color:#e2e8f0;">${escapeHtml(v.group || '—')}</span></td></tr>`
+      ).join('');
+    }
+    if (meta) {
+      const bits = [`${victims.length} victim(s) on file`];
+      if (data && data.new_count) bits.push(`${data.new_count} new since last sync`);
+      if (data && data.sync_error) bits.push(`Sync error: ${data.sync_error}`);
+      if (data && data.synced_at) bits.push(`Last synced: ${new Date(data.synced_at).toLocaleString()}`);
+      meta.textContent = bits.join(' · ');
+    }
+  }
+
+  async function loadRansomware() {
+    if (meta) meta.textContent = 'Syncing…';
+    try {
+      const resp = await fetch('/api/ransomware/victims');
+      const data = await resp.json();
+      renderVictims(data);
+    } catch (err) {
+      if (meta) meta.textContent = 'Sync failed - leaving previous results in place.';
+    }
+  }
+
+  if (refreshBtn) {
+    refreshBtn.addEventListener('click', () => {
+      refreshBtn.disabled = true;
+      loadRansomware().finally(() => { refreshBtn.disabled = false; });
+    });
+  }
+
+  // Expose function so setView() can trigger it
+  window.loadRansomwareMonitoringView = loadRansomware;
+
+  // Also load immediately if hash is already #ransomwaremonitoring on page load
+  if (getCurrentView() === 'ransomwaremonitoring') {
+    loadRansomware();
+  }
+})();
+// ================== END RANSOMWARE MONITORING ==================
+
 </script>
 </body>
 </html>
@@ -21003,6 +21174,26 @@ form.addEventListener('submit', async (e) => {
             return
         if self.path == "/api/customtools":
             self._send_json({"results": get_all_custom_tool_results()})
+            return
+        if self.path == "/api/ransomware/victims":
+            # Live sync on every visit (fast - a handful of lightweight,
+            # unauthenticated HTTP calls to ransomfeed.it, no rate limiting
+            # needed unlike the Custom Tools external APIs), then return the
+            # full known list plus how many were new in this sync so the
+            # frontend can call them out.
+            new_count = 0
+            sync_error = None
+            try:
+                fetched = custom_checks.fetch_ransomfeed_country_list("Portugal", year=0)
+                new_count = upsert_ransomware_victims(fetched)
+            except Exception as exc:
+                sync_error = str(exc)
+            self._send_json({
+                "victims": get_ransomware_victims(),
+                "new_count": new_count,
+                "synced_at": datetime.now(timezone.utc).isoformat(),
+                "sync_error": sync_error,
+            })
             return
         if self.path == "/api/workers":
             # OPTIMIZATION: Workers endpoint for real-time updates (never cached)
