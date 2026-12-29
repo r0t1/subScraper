@@ -10632,7 +10632,7 @@ button:hover { background:#1d4ed8; }
     <section class="module" data-view="ransomwaremonitoring">
       <div class="module-header">
         <h2>Ransomware Monitoring</h2>
-        <p class="muted">Tracks ransomware leak-site claims against Portuguese victims, sourced from ransomfeed.it's public claims list. Re-syncs automatically every time you open this page and keeps a permanent local history - nothing is ever removed, even if ransomfeed.it later changes or goes offline.</p>
+        <p class="muted">Tracks ransomware leak-site activity from two sources: ransomfeed.it's Portugal victims list (kept as a permanent local history) and ransomlook.io's trending groups and active-groups directory (current-state snapshots, refreshed each visit). Re-syncs automatically every time you open this page.</p>
       </div>
       <div class="module-body">
         <div class="card">
@@ -10649,6 +10649,35 @@ button:hover { background:#1d4ed8; }
               <tbody id="ransomware-tbody"><tr><td class="muted" colspan="3">Loading…</td></tr></tbody>
             </table>
           </div>
+        </div>
+
+        <div class="card" style="margin-top: 20px;">
+          <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 12px;">
+            <h3 style="margin: 0;">RansomLook - Trending groups</h3>
+            <div style="display: flex; align-items: center; gap: 10px;">
+              <span class="muted" id="ransomlook-hot-meta"></span>
+              <button class="btn secondary small" id="ransomlook-refresh-btn" type="button">Refresh now</button>
+            </div>
+          </div>
+          <p class="muted" style="margin-top: 0;">Groups actively posting recently, from ransomlook.io's own trending view - a quick read on who's most active right now (not Portugal-specific).</p>
+          <div class="table-wrapper" style="overflow-x: auto;">
+            <table class="targets-table">
+              <thead><tr><th>#</th><th>Group</th><th>Posts</th><th>Δ</th><th>Last post</th></tr></thead>
+              <tbody id="ransomlook-hot-tbody"><tr><td class="muted" colspan="5">Loading…</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card" style="margin-top: 20px;">
+          <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 12px;">
+            <h3 style="margin: 0;">RansomLook - Active groups directory</h3>
+            <div style="display: flex; align-items: center; gap: 10px;">
+              <span class="muted" id="ransomlook-browse-meta"></span>
+            </div>
+          </div>
+          <p class="muted" style="margin-top: 0;">Groups, markets and actors ransomlook.io currently marks "Healthy" (site/mirror reachable). Offline and degraded entries are left out - this is meant as a quick reference of who's currently active, not a full directory.</p>
+          <input id="ransomlook-browse-filter" type="text" placeholder="Filter by name…" style="width: 100%; margin-bottom: 12px;" />
+          <div id="ransomlook-browse-list"><p class="muted">Loading…</p></div>
         </div>
       </div>
     </section>
@@ -16653,12 +16682,72 @@ window.addEventListener('hashchange', () => {
 })();
 // ================== END CUSTOM TOOLS ==================
 
-// ================== RANSOMWARE MONITORING (ransomfeed.it) ==================
+// ================== RANSOMWARE MONITORING (ransomfeed.it + ransomlook.io) ==================
 (function () {
   const tbody = document.getElementById('ransomware-tbody');
   const meta = document.getElementById('ransomware-meta');
   const refreshBtn = document.getElementById('ransomware-refresh-btn');
   if (!tbody) return;
+
+  const rlHotTbody = document.getElementById('ransomlook-hot-tbody');
+  const rlHotMeta = document.getElementById('ransomlook-hot-meta');
+  const rlBrowseList = document.getElementById('ransomlook-browse-list');
+  const rlBrowseMeta = document.getElementById('ransomlook-browse-meta');
+  const rlBrowseFilter = document.getElementById('ransomlook-browse-filter');
+  const rlRefreshBtn = document.getElementById('ransomlook-refresh-btn');
+  let rlBrowseEntries = [];
+
+  function rlDeltaBadge(text, cls) {
+    cls = cls || '';
+    let bg = '#334155'; // neutral/flat
+    if (cls.includes('up')) bg = '#16a34a';
+    else if (cls.includes('down')) bg = '#dc2626';
+    else if (cls.includes('new')) bg = '#f59e0b';
+    return `<span class="mailsec-badge" style="background:${bg}; color:#fff;">${escapeHtml(text || '—')}</span>`;
+  }
+
+  function renderRansomlookHot(rows) {
+    if (!rlHotTbody) return;
+    rows = rows || [];
+    if (!rows.length) {
+      rlHotTbody.innerHTML = '<tr><td class="muted" colspan="5">No data yet.</td></tr>';
+      return;
+    }
+    rlHotTbody.innerHTML = rows.map(r => {
+      const groupCell = r.group_url
+        ? `<a href="${escapeHtml(r.group_url)}" target="_blank">${escapeHtml(r.group || '—')}</a>`
+        : escapeHtml(r.group || '—');
+      const lastPost = r.last_post_iso ? new Date(r.last_post_iso).toLocaleString() : escapeHtml(r.last_post_text || '—');
+      return `<tr><td>${r.rank != null ? r.rank : '—'}</td><td>${groupCell}</td><td>${r.posts != null ? r.posts : '—'}</td><td>${rlDeltaBadge(r.delta_text, r.delta_class)}</td><td>${lastPost}</td></tr>`;
+    }).join('');
+  }
+
+  function renderRansomlookBrowse(filterText) {
+    if (!rlBrowseList) return;
+    const q = (filterText || '').trim().toLowerCase();
+    const entries = q ? rlBrowseEntries.filter(e => (e.name || '').toLowerCase().includes(q)) : rlBrowseEntries;
+    if (!entries.length) {
+      rlBrowseList.innerHTML = '<p class="muted">No matching active groups.</p>';
+      return;
+    }
+    rlBrowseList.innerHTML = entries.map(e => {
+      const title = e.url
+        ? `<a href="${escapeHtml(e.url)}" target="_blank" style="font-weight:600;">${escapeHtml(e.name || '—')}</a>`
+        : `<strong>${escapeHtml(e.name || '—')}</strong>`;
+      const typeBadge = `<span class="mailsec-badge" style="background:#334155; color:#e2e8f0;">${escapeHtml(e.type || '—')}</span>`;
+      const statusBadge = e.status_badge ? `<span class="mailsec-badge" style="background:#16a34a; color:#fff;">${escapeHtml(e.status_badge)}</span>` : '';
+      const parserBadge = e.has_parser ? `<span class="mailsec-badge" style="background:#1d4ed8; color:#fff;">parser</span>` : '';
+      const desc = e.description ? `<p class="muted" style="margin:6px 0 0;">${escapeHtml(e.description)}</p>` : '';
+      return `<div style="padding:10px 0; border-bottom:1px solid #1f2937;">
+        <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">${title}${typeBadge}${statusBadge}${parserBadge}</div>
+        ${desc}
+      </div>`;
+    }).join('');
+  }
+
+  if (rlBrowseFilter) {
+    rlBrowseFilter.addEventListener('input', () => renderRansomlookBrowse(rlBrowseFilter.value));
+  }
 
   function renderVictims(data) {
     const victims = (data && data.victims) || [];
@@ -16689,6 +16778,26 @@ window.addEventListener('hashchange', () => {
     }
   }
 
+  async function loadRansomlook() {
+    if (rlHotMeta) rlHotMeta.textContent = 'Syncing…';
+    if (rlBrowseMeta) rlBrowseMeta.textContent = 'Syncing…';
+    try {
+      const resp = await fetch('/api/ransomware/ransomlook');
+      const data = await resp.json();
+      renderRansomlookHot(data.hot);
+      rlBrowseEntries = data.browse_healthy || [];
+      renderRansomlookBrowse(rlBrowseFilter ? rlBrowseFilter.value : '');
+      const bits = [];
+      if (data.synced_at) bits.push(`Last synced: ${new Date(data.synced_at).toLocaleString()}`);
+      if (data.sync_error) bits.push(`Error: ${data.sync_error}`);
+      if (rlHotMeta) rlHotMeta.textContent = bits.join(' · ');
+      if (rlBrowseMeta) rlBrowseMeta.textContent = `${rlBrowseEntries.length} active`;
+    } catch (err) {
+      if (rlHotMeta) rlHotMeta.textContent = 'Sync failed - leaving previous results in place.';
+      if (rlBrowseMeta) rlBrowseMeta.textContent = '';
+    }
+  }
+
   if (refreshBtn) {
     refreshBtn.addEventListener('click', () => {
       refreshBtn.disabled = true;
@@ -16696,12 +16805,23 @@ window.addEventListener('hashchange', () => {
     });
   }
 
+  if (rlRefreshBtn) {
+    rlRefreshBtn.addEventListener('click', () => {
+      rlRefreshBtn.disabled = true;
+      loadRansomlook().finally(() => { rlRefreshBtn.disabled = false; });
+    });
+  }
+
   // Expose function so setView() can trigger it
-  window.loadRansomwareMonitoringView = loadRansomware;
+  window.loadRansomwareMonitoringView = function () {
+    loadRansomware();
+    loadRansomlook();
+  };
 
   // Also load immediately if hash is already #ransomwaremonitoring on page load
   if (getCurrentView() === 'ransomwaremonitoring') {
     loadRansomware();
+    loadRansomlook();
   }
 })();
 // ================== END RANSOMWARE MONITORING ==================
@@ -21191,6 +21311,47 @@ form.addEventListener('submit', async (e) => {
             self._send_json({
                 "victims": get_ransomware_victims(),
                 "new_count": new_count,
+                "synced_at": datetime.now(timezone.utc).isoformat(),
+                "sync_error": sync_error,
+            })
+            return
+        if self.path == "/api/ransomware/ransomlook":
+            # RansomLook.io - trending groups (/hot) and the subset of the
+            # browse directory currently marked "healthy". Unlike the
+            # ransomfeed.it victims above, this is current-state data (not a
+            # permanent history), so it's simply overwritten on each sync -
+            # reusing the same storage as Custom Tools results (a key ->
+            # JSON blob table), just under its own keys.
+            hot_rows: List[Dict[str, Any]] = []
+            healthy_entries: List[Dict[str, Any]] = []
+            sync_error = None
+            try:
+                hot_rows = custom_checks.fetch_ransomlook_hot()
+                save_custom_tool_result("ransomlook_hot", "", {"rows": hot_rows})
+            except Exception as exc:
+                sync_error = f"Trending sync failed: {exc}"
+            try:
+                healthy_entries = custom_checks.fetch_ransomlook_browse_healthy()
+                save_custom_tool_result("ransomlook_browse_healthy", "", {"entries": healthy_entries})
+            except Exception as exc:
+                browse_err = f"Browse sync failed: {exc}"
+                sync_error = f"{sync_error}; {browse_err}" if sync_error else browse_err
+
+            # Fall back to the last successfully saved copy of whichever part
+            # failed this round, rather than wiping the page on a transient
+            # error.
+            if not hot_rows:
+                cached = get_custom_tool_result("ransomlook_hot")
+                if cached and cached.get("data"):
+                    hot_rows = cached["data"].get("rows", [])
+            if not healthy_entries:
+                cached = get_custom_tool_result("ransomlook_browse_healthy")
+                if cached and cached.get("data"):
+                    healthy_entries = cached["data"].get("entries", [])
+
+            self._send_json({
+                "hot": hot_rows,
+                "browse_healthy": healthy_entries,
                 "synced_at": datetime.now(timezone.utc).isoformat(),
                 "sync_error": sync_error,
             })

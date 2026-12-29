@@ -18,6 +18,7 @@ import subprocess
 import threading
 import time
 from datetime import datetime, timezone
+from html.parser import HTMLParser
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urljoin
@@ -1178,3 +1179,237 @@ def fetch_ransomfeed_country_list(
         offset += page_size
 
     return all_rows
+
+
+# ---------------------------------------------------------------------------
+# RansomLook (ransomlook.io) - Trending groups + healthy-group directory
+# ---------------------------------------------------------------------------
+#
+# Unlike ransomfeed.it above, these two pages (/hot and /browse) are plain
+# server-rendered HTML with no client-side AJAX involved - confirmed by
+# inspecting the real page's network requests while reviewing it (only the
+# page's own static assets load, no separate XHR/JSON call), so a direct,
+# unauthenticated GET of the page itself is all that's needed. No API key
+# required (RansomLook's public API doesn't need one either).
+
+_RANSOMLOOK_BASE_URL = "https://www.ransomlook.io"
+
+
+class _RansomlookHotParser(HTMLParser):
+    """
+    Parses /hot's single results table (<table class="rl-table rl-table--hot">).
+    Columns (0-indexed): 0 rank, 1 group name+link, 2 posts, 3 delta badge,
+    4 trend sparkline (ignored - not replicated, per product decision), 5 last
+    post (a <time datetime="..."> plus a "Xh/Xd ago" text node).
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.rows: List[Dict[str, Any]] = []
+        self._in_tbody = False
+        self._in_row = False
+        self._cell_idx = -1
+        self._row: Optional[Dict[str, Any]] = None
+        self._text_buf: List[str] = []
+        self._link_href: Optional[str] = None
+        self._time_datetime: Optional[str] = None
+
+    def handle_starttag(self, tag, attrs):
+        attrs_d = dict(attrs)
+        if tag == "tbody":
+            self._in_tbody = True
+        elif tag == "tr" and self._in_tbody:
+            self._in_row = True
+            self._cell_idx = -1
+            self._row = {
+                "rank": "", "group": "", "group_path": None, "posts": "",
+                "delta_text": "", "delta_class": "", "last_post_iso": None,
+                "last_post_text": "",
+            }
+        elif tag == "td" and self._in_row:
+            self._cell_idx += 1
+            self._text_buf = []
+        elif tag == "a" and self._in_row and self._cell_idx == 1:
+            self._link_href = attrs_d.get("href")
+        elif tag == "span" and self._in_row and self._cell_idx == 3:
+            cls = attrs_d.get("class", "")
+            if "delta-badge" in cls.split():
+                self._row["delta_class"] = cls
+        elif tag == "time" and self._in_row and self._cell_idx == 5:
+            self._time_datetime = attrs_d.get("datetime")
+
+    def handle_endtag(self, tag):
+        if tag == "td" and self._in_row:
+            text = "".join(self._text_buf).strip()
+            if self._cell_idx == 0:
+                self._row["rank"] = text
+            elif self._cell_idx == 1:
+                self._row["group"] = text
+                self._row["group_path"] = self._link_href
+                self._link_href = None
+            elif self._cell_idx == 2:
+                self._row["posts"] = text
+            elif self._cell_idx == 3:
+                self._row["delta_text"] = text
+            elif self._cell_idx == 5:
+                self._row["last_post_text"] = text
+                self._row["last_post_iso"] = self._time_datetime
+        elif tag == "tr" and self._in_row:
+            if self._row and self._row.get("group"):
+                self.rows.append(self._row)
+            self._in_row = False
+            self._row = None
+        elif tag == "tbody":
+            self._in_tbody = False
+
+    def handle_data(self, data):
+        if self._in_row and self._cell_idx >= 0:
+            self._text_buf.append(data)
+
+
+class _RansomlookBrowseParser(HTMLParser):
+    """
+    Parses /browse's card grid. Each entry is an
+    <a class="item-card card-type-{group|market|actor}" data-health="...">
+    containing a .card-title (name), a .badge-status (post count fraction),
+    an optional .badge-neutral (e.g. "parser") and an optional .card-meta
+    (description paragraph).
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.entries: List[Dict[str, Any]] = []
+        self._card: Optional[Dict[str, Any]] = None
+        self._capture: Optional[str] = None
+        self._text_buf: List[str] = []
+
+    def handle_starttag(self, tag, attrs):
+        attrs_d = dict(attrs)
+        classes = (attrs_d.get("class") or "").split()
+        if tag == "a" and "item-card" in classes:
+            card_type = None
+            for c in classes:
+                if c.startswith("card-type-") and c != "card-type-chip":
+                    card_type = c[len("card-type-"):]
+            self._card = {
+                "name": "", "type": card_type, "path": attrs_d.get("href"),
+                "health": attrs_d.get("data-health"), "status_badge": "",
+                "has_parser": False, "description": "",
+            }
+            return
+        if self._card is None:
+            return
+        if tag == "h3" and "card-title" in classes:
+            self._capture = "title"
+            self._text_buf = []
+        elif tag == "span" and "badge-status" in classes:
+            self._capture = "status"
+            self._text_buf = []
+        elif tag == "span" and "badge-neutral" in classes:
+            self._capture = "neutral"
+            self._text_buf = []
+        elif tag == "p" and "card-meta" in classes:
+            self._capture = "meta"
+            self._text_buf = []
+
+    def handle_endtag(self, tag):
+        if self._card is None:
+            return
+        if tag == "a":
+            if self._card.get("name"):
+                self.entries.append(self._card)
+            self._card = None
+            self._capture = None
+            return
+        if tag in ("h3", "span", "p") and self._capture:
+            text = "".join(self._text_buf).strip()
+            if self._capture == "title":
+                self._card["name"] = text
+            elif self._capture == "status":
+                self._card["status_badge"] = text
+            elif self._capture == "neutral":
+                if text.lower() == "parser":
+                    self._card["has_parser"] = True
+            elif self._capture == "meta":
+                self._card["description"] = text
+            self._capture = None
+
+    def handle_data(self, data):
+        if self._capture:
+            self._text_buf.append(data)
+
+
+def _ransomlook_normalize_dt(raw: Optional[str]) -> Optional[str]:
+    if not raw:
+        return None
+    raw = raw.strip()
+    fmt = "%Y-%m-%d %H:%M:%S.%f" if "." in raw else "%Y-%m-%d %H:%M:%S"
+    try:
+        dt = datetime.strptime(raw, fmt)
+        return dt.replace(tzinfo=timezone.utc).isoformat()
+    except Exception:
+        return None
+
+
+def fetch_ransomlook_hot(timeout: int = 20) -> List[Dict[str, Any]]:
+    url = f"{_RANSOMLOOK_BASE_URL}/hot"
+    req = Request(url, headers={"User-Agent": "ReconCommandCenter/1.0", "Accept": "text/html"})
+    with urlopen(req, timeout=timeout) as resp:
+        data = resp.read()
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        text = data.decode("latin-1", errors="ignore")
+
+    parser = _RansomlookHotParser()
+    parser.feed(text)
+
+    rows = []
+    for r in parser.rows:
+        try:
+            rank = int(re.sub(r"\D", "", r["rank"])) if re.sub(r"\D", "", r["rank"]) else None
+        except ValueError:
+            rank = None
+        try:
+            posts = int(re.sub(r"\D", "", r["posts"])) if re.sub(r"\D", "", r["posts"]) else None
+        except ValueError:
+            posts = None
+        group_path = r.get("group_path") or ""
+        rows.append({
+            "rank": rank,
+            "group": r["group"],
+            "group_url": urljoin(_RANSOMLOOK_BASE_URL, group_path) if group_path else None,
+            "posts": posts,
+            "delta_text": r["delta_text"],
+            "delta_class": r["delta_class"],
+            "last_post_iso": _ransomlook_normalize_dt(r["last_post_iso"]),
+            "last_post_text": r["last_post_text"],
+        })
+    return rows
+
+
+def fetch_ransomlook_browse_healthy(timeout: int = 30) -> List[Dict[str, Any]]:
+    url = f"{_RANSOMLOOK_BASE_URL}/browse"
+    req = Request(url, headers={"User-Agent": "ReconCommandCenter/1.0", "Accept": "text/html"})
+    with urlopen(req, timeout=timeout) as resp:
+        data = resp.read()
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        text = data.decode("latin-1", errors="ignore")
+
+    parser = _RansomlookBrowseParser()
+    parser.feed(text)
+
+    return [
+        {
+            "name": e["name"],
+            "type": e["type"],
+            "url": urljoin(_RANSOMLOOK_BASE_URL, e["path"]) if e.get("path") else None,
+            "status_badge": e["status_badge"],
+            "has_parser": e["has_parser"],
+            "description": e["description"],
+        }
+        for e in parser.entries
+        if e.get("health") == "healthy"
+    ]
