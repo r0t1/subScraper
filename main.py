@@ -1843,6 +1843,9 @@ def default_config() -> Dict[str, Any]:
         "default_wordlist": "",
         "viewdns_api_key": "",
         "virustotal_api_key": "",
+        "vecert_cf_clearance": "",
+        "vecert_user_agent": "",
+        "vecert_search_term": "portugal",
         "skip_nikto_by_default": False,
         "enable_screenshots": True,
         "enable_amass": True,
@@ -3574,6 +3577,24 @@ def update_config_settings(values: Dict[str, Any]) -> Tuple[bool, str, Dict[str,
         new_vt_key = str(values.get("virustotal_api_key") or "").strip()
         if cfg.get("virustotal_api_key", "") != new_vt_key:
             cfg["virustotal_api_key"] = new_vt_key
+            changed = True
+
+    if "vecert_cf_clearance" in values:
+        new_cf = str(values.get("vecert_cf_clearance") or "").strip()
+        if cfg.get("vecert_cf_clearance", "") != new_cf:
+            cfg["vecert_cf_clearance"] = new_cf
+            changed = True
+
+    if "vecert_user_agent" in values:
+        new_ua = str(values.get("vecert_user_agent") or "").strip()
+        if cfg.get("vecert_user_agent", "") != new_ua:
+            cfg["vecert_user_agent"] = new_ua
+            changed = True
+
+    if "vecert_search_term" in values:
+        new_term = str(values.get("vecert_search_term") or "").strip()
+        if cfg.get("vecert_search_term", "") != new_term:
+            cfg["vecert_search_term"] = new_term
             changed = True
 
     if "default_interval" in values:
@@ -9609,6 +9630,7 @@ button:hover { background:#1d4ed8; }
       <a class="nav-link" data-view="database" href="#database">Database</a>
       <a class="nav-link" data-view="customtools" href="#customtools">Custom Tools</a>
       <a class="nav-link" data-view="ransomwaremonitoring" href="#ransomwaremonitoring">Ransomware Monitoring</a>
+      <a class="nav-link" data-view="threatintel" href="#threatintel">Threat Intel (VECERT)</a>
       <a class="nav-link" data-view="howto" href="#howto">How to use this tool</a>
       <a class="nav-link" data-view="guide" href="#guide">User Guide</a>
     </nav>
@@ -10105,6 +10127,30 @@ button:hover { background:#1d4ed8; }
                 <label style="display: block; margin-top: 12px;">
                   <span style="font-size: 13px; color: var(--muted);">API Key:</span>
                   <input type="text" id="settings-virustotal-api-key" name="virustotal_api_key" placeholder="Enter VirusTotal API key" style="width: 100%; margin-top: 4px;" />
+                </label>
+              </div>
+
+              <!-- VECERT Threat Intel -->
+              <div style="background: #050b18; border: 1px solid #1f2937; border-radius: 10px; padding: 16px; margin-bottom: 16px;">
+                <div style="display: flex; justify-content: space-between; align-items: start; margin-bottom: 8px;">
+                  <div>
+                    <strong style="font-size: 15px; color: #e2e8f0;">VECERT Threat Intel</strong>
+                  </div>
+                </div>
+                <p style="font-size: 13px; color: var(--muted); margin: 8px 0;">
+                  Powers the Threat Intel (VECERT) page's Forums search against analyzer.vecert.io. That site sits behind a Cloudflare check, so this isn't an API key - it's a session cookie captured from your own browser after it passes that check (DevTools &gt; Network, copy the <code>cf_clearance</code> value from any request's Cookie header). It expires periodically and will need re-pasting here when the page starts reporting a sync error.
+                </p>
+                <label style="display: block; margin-top: 12px;">
+                  <span style="font-size: 13px; color: var(--muted);">cf_clearance cookie:</span>
+                  <input type="password" id="settings-vecert-cf-clearance" name="vecert_cf_clearance" placeholder="Paste the cf_clearance cookie value" style="width: 100%; margin-top: 4px;" autocomplete="off" />
+                </label>
+                <label style="display: block; margin-top: 12px;">
+                  <span style="font-size: 13px; color: var(--muted);">Browser User-Agent (must match the browser that captured the cookie):</span>
+                  <input type="text" id="settings-vecert-user-agent" name="vecert_user_agent" placeholder="e.g. Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0" style="width: 100%; margin-top: 4px;" />
+                </label>
+                <label style="display: block; margin-top: 12px;">
+                  <span style="font-size: 13px; color: var(--muted);">Default search term:</span>
+                  <input type="text" id="settings-vecert-search-term" name="vecert_search_term" placeholder="e.g. portugal" style="width: 100%; margin-top: 4px;" />
                 </label>
               </div>
 
@@ -10682,6 +10728,30 @@ button:hover { background:#1d4ed8; }
       </div>
     </section>
 
+    <section class="module" data-view="threatintel">
+      <div class="module-header">
+        <h2>Threat Intel (VECERT)</h2>
+        <p class="muted">Searches analyzer.vecert.io's Forums intelligence feed (leak/forum/Telegram case previews) and shows the result cards the same way the site does. This is a teaser view only - card previews are what VECERT itself shows without a paid report, nothing further is unlocked here.</p>
+      </div>
+      <div class="module-body">
+        <div class="card">
+          <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 12px;">
+            <h3 style="margin: 0;">Forums search</h3>
+            <div style="display: flex; align-items: center; gap: 10px;">
+              <span class="muted" id="vecert-meta"></span>
+              <button class="btn secondary small" id="vecert-refresh-btn" type="button">Refresh now</button>
+            </div>
+          </div>
+          <p class="muted" style="margin-top: 0;">Needs a <code>cf_clearance</code> cookie configured under <strong>Settings &rarr; VECERT Threat Intel</strong> - captured from your own signed-in browser session, since analyzer.vecert.io sits behind a Cloudflare check. It expires periodically; this page will tell you when it needs refreshing.</p>
+          <div style="display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px;">
+            <input id="vecert-search-input" type="text" placeholder="Search term (e.g. portugal)" style="flex: 1; min-width: 200px;" />
+            <button class="btn small" id="vecert-search-btn" type="button">Search</button>
+          </div>
+          <div id="vecert-results-list"><p class="muted">Loading…</p></div>
+        </div>
+      </div>
+    </section>
+
     <section class="module" data-view="howto">
       <div class="module-header">
         <h2>How to use this tool</h2>
@@ -10934,6 +11004,10 @@ function setView(target) {
   if (next === 'ransomwaremonitoring' && typeof loadRansomwareMonitoringView === 'function') {
     loadRansomwareMonitoringView();
   }
+  // Re-sync VECERT Threat Intel every time this view is opened
+  if (next === 'threatintel' && typeof loadThreatIntelView === 'function') {
+    loadThreatIntelView();
+  }
 }
 navLinks.forEach(link => {
   link.addEventListener('click', (event) => {
@@ -10992,6 +11066,9 @@ const settingsForm = document.getElementById('settings-form');
 const settingsWordlist = document.getElementById('settings-wordlist');
 const settingsViewdnsApiKey = document.getElementById('settings-viewdns-api-key');
 const settingsVirustotalApiKey = document.getElementById('settings-virustotal-api-key');
+const settingsVecertCfClearance = document.getElementById('settings-vecert-cf-clearance');
+const settingsVecertUserAgent = document.getElementById('settings-vecert-user-agent');
+const settingsVecertSearchTerm = document.getElementById('settings-vecert-search-term');
 const settingsInterval = document.getElementById('settings-interval');
 const settingsWildcardTlds = document.getElementById('settings-wildcard-tlds');
 const settingsSkipNikto = document.getElementById('settings-skip-nikto');
@@ -15206,6 +15283,9 @@ function renderSettings(config, tools) {
     settingsWordlist.value = config.default_wordlist || '';
     if (settingsViewdnsApiKey) settingsViewdnsApiKey.value = config.viewdns_api_key || '';
     if (settingsVirustotalApiKey) settingsVirustotalApiKey.value = config.virustotal_api_key || '';
+    if (settingsVecertCfClearance) settingsVecertCfClearance.value = config.vecert_cf_clearance || '';
+    if (settingsVecertUserAgent) settingsVecertUserAgent.value = config.vecert_user_agent || '';
+    if (settingsVecertSearchTerm) settingsVecertSearchTerm.value = config.vecert_search_term || '';
     settingsInterval.value = config.default_interval || 30;
     settingsWildcardTlds.value = (config.wildcard_tlds || []).join(', ');
     settingsSkipNikto.checked = !!config.skip_nikto_by_default;
@@ -15457,6 +15537,9 @@ if (settingsForm) {
         default_wordlist: settingsWordlist ? settingsWordlist.value : '',
         viewdns_api_key: settingsViewdnsApiKey ? settingsViewdnsApiKey.value : '',
         virustotal_api_key: settingsVirustotalApiKey ? settingsVirustotalApiKey.value : '',
+        vecert_cf_clearance: settingsVecertCfClearance ? settingsVecertCfClearance.value : '',
+        vecert_user_agent: settingsVecertUserAgent ? settingsVecertUserAgent.value : '',
+        vecert_search_term: settingsVecertSearchTerm ? settingsVecertSearchTerm.value : '',
         default_interval: settingsInterval ? settingsInterval.value : '',
         wildcard_tlds: settingsWildcardTlds ? settingsWildcardTlds.value : '',
         skip_nikto_by_default: settingsSkipNikto ? settingsSkipNikto.checked : false,
@@ -16832,6 +16915,106 @@ window.addEventListener('hashchange', () => {
   }
 })();
 // ================== END RANSOMWARE MONITORING ==================
+
+// ================== THREAT INTEL (VECERT) ==================
+(function () {
+  const resultsList = document.getElementById('vecert-results-list');
+  const meta = document.getElementById('vecert-meta');
+  const refreshBtn = document.getElementById('vecert-refresh-btn');
+  const searchInput = document.getElementById('vecert-search-input');
+  const searchBtn = document.getElementById('vecert-search-btn');
+  if (!resultsList) return;
+
+  let lastSearchExplicit = false;
+
+  function vecertSourceBadge(sourceType) {
+    const t = (sourceType || 'evidence').toUpperCase();
+    return `<span class="mailsec-badge" style="background:#334155; color:#e2e8f0;">${escapeHtml(t)}</span>`;
+  }
+
+  function vecertStars(n) {
+    n = n || 0;
+    let out = '';
+    for (let i = 0; i < 5; i++) out += i < n ? '★' : '☆';
+    return `<span style="color:#f59e0b; letter-spacing:1px;">${out}</span>`;
+  }
+
+  function renderVecertCases(data) {
+    const cases = (data && data.cases) || [];
+    if (!cases.length) {
+      resultsList.innerHTML = '<p class="muted">No matching cases.</p>';
+      return;
+    }
+    resultsList.innerHTML = `<div class="row g-3">` + cases.map(c => {
+      const title = escapeHtml(c.title || c.case_id || 'Untitled case');
+      return `<div class="col-md-6 col-lg-4" style="margin-bottom:12px;">
+        <div style="border:1px solid #1f2937; border-radius:8px; padding:12px; height:100%;">
+          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+            ${vecertSourceBadge(c.source_type)}
+            <span class="muted" style="font-size:12px;">CASE #${escapeHtml(c.case_id || '—')}</span>
+          </div>
+          <div style="font-weight:600; margin-bottom:4px;">${title}</div>
+          <div class="muted" style="font-size:12px; margin-bottom:8px;">${escapeHtml(c.sector || '')}</div>
+          <div style="font-size:13px; margin-bottom:4px;"><strong>Threat actor:</strong> ${escapeHtml(c.actor || '—')}</div>
+          <div style="font-size:13px; margin-bottom:4px;">${vecertStars(c.stars)} ${c.publications != null ? escapeHtml(String(c.publications)) + ' publication(s)' : ''}</div>
+          <div style="font-size:13px; margin-bottom:4px;"><strong>Date:</strong> ${escapeHtml(c.date || '—')}</div>
+          <div style="font-size:13px;"><strong>Country victim:</strong> ${escapeHtml(c.country || '—')}</div>
+        </div>
+      </div>`;
+    }).join('') + `</div>`;
+  }
+
+  async function loadVecert(explicitSearch) {
+    if (meta) meta.textContent = 'Syncing…';
+    const term = explicitSearch !== undefined ? explicitSearch : (searchInput ? searchInput.value : '');
+    lastSearchExplicit = explicitSearch !== undefined;
+    try {
+      const resp = await fetch('/api/threatintel/vecert/search', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ search: term, search_explicit: lastSearchExplicit }),
+      });
+      const data = await resp.json();
+      renderVecertCases(data);
+      if (searchInput && !lastSearchExplicit && data.search) searchInput.value = data.search;
+      const bits = [];
+      if (data.cases) bits.push(`${data.cases.length} case(s) across ${data.pages_fetched || 0}/${data.total_pages || '?'} page(s)`);
+      if (data.synced_at) bits.push(`Last synced: ${new Date(data.synced_at).toLocaleString()}`);
+      if (data.sync_error) bits.push(`Error: ${data.sync_error}`);
+      if (meta) meta.textContent = bits.join(' · ');
+    } catch (err) {
+      if (meta) meta.textContent = 'Sync failed - leaving previous results in place.';
+    }
+  }
+
+  if (refreshBtn) {
+    refreshBtn.addEventListener('click', () => {
+      refreshBtn.disabled = true;
+      loadVecert(lastSearchExplicit ? (searchInput ? searchInput.value : '') : undefined).finally(() => { refreshBtn.disabled = false; });
+    });
+  }
+  if (searchBtn) {
+    searchBtn.addEventListener('click', () => {
+      loadVecert(searchInput ? searchInput.value : '');
+    });
+  }
+  if (searchInput) {
+    searchInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); loadVecert(searchInput.value); }
+    });
+  }
+
+  // Expose function so setView() can trigger it
+  window.loadThreatIntelView = function () {
+    loadVecert();
+  };
+
+  // Also load immediately if hash is already #threatintel on page load
+  if (getCurrentView() === 'threatintel') {
+    loadVecert();
+  }
+})();
+// ================== END THREAT INTEL (VECERT) ==================
 
 </script>
 </body>
@@ -21926,6 +22109,7 @@ form.addEventListener('submit', async (e) => {
             "/api/customtools/ip-history",
             "/api/customtools/subdomains",
             "/api/customtools/virustotal",
+            "/api/threatintel/vecert/search",
         }
         if self.path not in allowed:
             self.send_error(HTTPStatus.NOT_FOUND, "Not Found")
@@ -22237,6 +22421,57 @@ form.addEventListener('submit', async (e) => {
 
             threading.Thread(target=_virustotal_async, name="virustotal-domain-check", daemon=True).start()
             self._send_json({"success": True, "message": f"VirusTotal check started for {domain}. This can take a couple of minutes due to free-tier rate limits - refresh later."})
+            return
+
+        # Threat Intel (VECERT) - Forums search against analyzer.vecert.io.
+        # Current-state snapshot (overwritten each search), same pattern as
+        # the RansomLook data above. Requires a cf_clearance cookie captured
+        # by the user from their own browser (see Settings) - this page sits
+        # behind a Cloudflare check that a plain server-side request can't
+        # pass on its own.
+        if self.path == "/api/threatintel/vecert/search":
+            cfg = get_config()
+            search_term = (payload.get("search") or "").strip()
+            if not search_term and not payload.get("search_explicit"):
+                search_term = (cfg.get("vecert_search_term") or "").strip()
+            date_from = (payload.get("date_from") or "").strip()
+            date_to = (payload.get("date_to") or "").strip()
+            country = (payload.get("country") or "").strip()
+            author = (payload.get("author") or "").strip()
+            cases: List[Dict[str, Any]] = []
+            pages_fetched = 0
+            total_pages = 1
+            sync_error = None
+            try:
+                cases, pages_fetched, total_pages = custom_checks.fetch_vecert_forums(
+                    cfg,
+                    search=search_term,
+                    date_from=date_from,
+                    date_to=date_to,
+                    country=country,
+                    author=author,
+                )
+                save_custom_tool_result("vecert_forums", search_term, {
+                    "cases": cases, "pages_fetched": pages_fetched, "total_pages": total_pages,
+                    "search": search_term, "date_from": date_from, "date_to": date_to,
+                    "country": country, "author": author,
+                })
+            except Exception as exc:
+                sync_error = str(exc)
+                cached = get_custom_tool_result("vecert_forums")
+                if cached and cached.get("data"):
+                    data = cached["data"]
+                    cases = data.get("cases", [])
+                    pages_fetched = data.get("pages_fetched", 0)
+                    total_pages = data.get("total_pages", 1)
+            self._send_json({
+                "cases": cases,
+                "pages_fetched": pages_fetched,
+                "total_pages": total_pages,
+                "search": search_term,
+                "synced_at": datetime.now(timezone.utc).isoformat(),
+                "sync_error": sync_error,
+            })
             return
 
         if self.path == "/api/monitors":
