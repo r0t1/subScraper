@@ -1182,7 +1182,8 @@ def fetch_ransomfeed_country_list(
 
 
 # ---------------------------------------------------------------------------
-# RansomLook (ransomlook.io) - Trending groups + healthy-group directory
+# RansomLook (ransomlook.io) - Trending groups + active-group directory
+# ("active" = healthy or degraded, i.e. at least one reachable source)
 # ---------------------------------------------------------------------------
 #
 # Unlike ransomfeed.it above, these two pages (/hot and /browse) are plain
@@ -1388,7 +1389,12 @@ def fetch_ransomlook_hot(timeout: int = 20) -> List[Dict[str, Any]]:
     return rows
 
 
-def fetch_ransomlook_browse_healthy(timeout: int = 30) -> List[Dict[str, Any]]:
+def fetch_ransomlook_browse_active(timeout: int = 30) -> List[Dict[str, Any]]:
+    """
+    Returns every /browse entry ransomlook.io currently marks "healthy" or
+    "degraded" - i.e. anything with at least one reachable source/mirror.
+    Only "offline" (no reachable source at all) is left out.
+    """
     url = f"{_RANSOMLOOK_BASE_URL}/browse"
     req = Request(url, headers={"User-Agent": "ReconCommandCenter/1.0", "Accept": "text/html"})
     with urlopen(req, timeout=timeout) as resp:
@@ -1405,11 +1411,12 @@ def fetch_ransomlook_browse_healthy(timeout: int = 30) -> List[Dict[str, Any]]:
         {
             "name": e["name"],
             "type": e["type"],
+            "health": e.get("health"),
             "url": urljoin(_RANSOMLOOK_BASE_URL, e["path"]) if e.get("path") else None,
             "status_badge": e["status_badge"],
             "has_parser": e["has_parser"],
             "description": e["description"],
         }
         for e in parser.entries
-        if e.get("health") == "healthy"
+        if e.get("health") in ("healthy", "degraded")
     ]

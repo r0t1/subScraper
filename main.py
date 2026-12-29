@@ -10675,7 +10675,7 @@ button:hover { background:#1d4ed8; }
               <span class="muted" id="ransomlook-browse-meta"></span>
             </div>
           </div>
-          <p class="muted" style="margin-top: 0;">Groups, markets and actors ransomlook.io currently marks "Healthy" (site/mirror reachable). Offline and degraded entries are left out - this is meant as a quick reference of who's currently active, not a full directory.</p>
+          <p class="muted" style="margin-top: 0;">Groups, markets and actors ransomlook.io currently marks "Healthy" or "Degraded" - i.e. at least one reachable source/mirror. Only fully "Offline" entries are left out - this is meant as a quick reference of who's currently active, not a full directory.</p>
           <input id="ransomlook-browse-filter" type="text" placeholder="Filter by name…" style="width: 100%; margin-bottom: 12px;" />
           <div id="ransomlook-browse-list"><p class="muted">Loading…</p></div>
         </div>
@@ -16722,6 +16722,12 @@ window.addEventListener('hashchange', () => {
     }).join('');
   }
 
+  function rlHealthBadge(health) {
+    if (health === 'healthy') return `<span class="mailsec-badge" style="background:#16a34a; color:#fff;">healthy</span>`;
+    if (health === 'degraded') return `<span class="mailsec-badge" style="background:#f59e0b; color:#1f2937;">degraded</span>`;
+    return '';
+  }
+
   function renderRansomlookBrowse(filterText) {
     if (!rlBrowseList) return;
     const q = (filterText || '').trim().toLowerCase();
@@ -16735,11 +16741,12 @@ window.addEventListener('hashchange', () => {
         ? `<a href="${escapeHtml(e.url)}" target="_blank" style="font-weight:600;">${escapeHtml(e.name || '—')}</a>`
         : `<strong>${escapeHtml(e.name || '—')}</strong>`;
       const typeBadge = `<span class="mailsec-badge" style="background:#334155; color:#e2e8f0;">${escapeHtml(e.type || '—')}</span>`;
-      const statusBadge = e.status_badge ? `<span class="mailsec-badge" style="background:#16a34a; color:#fff;">${escapeHtml(e.status_badge)}</span>` : '';
+      const healthBadge = rlHealthBadge(e.health);
+      const statusBadge = e.status_badge ? `<span class="mailsec-badge" style="background:#1e293b; color:#e2e8f0;">${escapeHtml(e.status_badge)}</span>` : '';
       const parserBadge = e.has_parser ? `<span class="mailsec-badge" style="background:#1d4ed8; color:#fff;">parser</span>` : '';
       const desc = e.description ? `<p class="muted" style="margin:6px 0 0;">${escapeHtml(e.description)}</p>` : '';
       return `<div style="padding:10px 0; border-bottom:1px solid #1f2937;">
-        <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">${title}${typeBadge}${statusBadge}${parserBadge}</div>
+        <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">${title}${typeBadge}${healthBadge}${statusBadge}${parserBadge}</div>
         ${desc}
       </div>`;
     }).join('');
@@ -16785,7 +16792,7 @@ window.addEventListener('hashchange', () => {
       const resp = await fetch('/api/ransomware/ransomlook');
       const data = await resp.json();
       renderRansomlookHot(data.hot);
-      rlBrowseEntries = data.browse_healthy || [];
+      rlBrowseEntries = data.browse_active || [];
       renderRansomlookBrowse(rlBrowseFilter ? rlBrowseFilter.value : '');
       const bits = [];
       if (data.synced_at) bits.push(`Last synced: ${new Date(data.synced_at).toLocaleString()}`);
@@ -21317,13 +21324,15 @@ form.addEventListener('submit', async (e) => {
             return
         if self.path == "/api/ransomware/ransomlook":
             # RansomLook.io - trending groups (/hot) and the subset of the
-            # browse directory currently marked "healthy". Unlike the
-            # ransomfeed.it victims above, this is current-state data (not a
-            # permanent history), so it's simply overwritten on each sync -
-            # reusing the same storage as Custom Tools results (a key ->
-            # JSON blob table), just under its own keys.
+            # browse directory currently marked "healthy" or "degraded" (i.e.
+            # at least one reachable source - only fully "offline" entries are
+            # left out). Unlike the ransomfeed.it victims above, this is
+            # current-state data (not a permanent history), so it's simply
+            # overwritten on each sync - reusing the same storage as Custom
+            # Tools results (a key -> JSON blob table), just under its own
+            # keys.
             hot_rows: List[Dict[str, Any]] = []
-            healthy_entries: List[Dict[str, Any]] = []
+            active_entries: List[Dict[str, Any]] = []
             sync_error = None
             try:
                 hot_rows = custom_checks.fetch_ransomlook_hot()
@@ -21331,8 +21340,8 @@ form.addEventListener('submit', async (e) => {
             except Exception as exc:
                 sync_error = f"Trending sync failed: {exc}"
             try:
-                healthy_entries = custom_checks.fetch_ransomlook_browse_healthy()
-                save_custom_tool_result("ransomlook_browse_healthy", "", {"entries": healthy_entries})
+                active_entries = custom_checks.fetch_ransomlook_browse_active()
+                save_custom_tool_result("ransomlook_browse_active", "", {"entries": active_entries})
             except Exception as exc:
                 browse_err = f"Browse sync failed: {exc}"
                 sync_error = f"{sync_error}; {browse_err}" if sync_error else browse_err
@@ -21344,14 +21353,14 @@ form.addEventListener('submit', async (e) => {
                 cached = get_custom_tool_result("ransomlook_hot")
                 if cached and cached.get("data"):
                     hot_rows = cached["data"].get("rows", [])
-            if not healthy_entries:
-                cached = get_custom_tool_result("ransomlook_browse_healthy")
+            if not active_entries:
+                cached = get_custom_tool_result("ransomlook_browse_active")
                 if cached and cached.get("data"):
-                    healthy_entries = cached["data"].get("entries", [])
+                    active_entries = cached["data"].get("entries", [])
 
             self._send_json({
                 "hot": hot_rows,
-                "browse_healthy": healthy_entries,
+                "browse_active": active_entries,
                 "synced_at": datetime.now(timezone.utc).isoformat(),
                 "sync_error": sync_error,
             })
