@@ -1436,6 +1436,10 @@ def fetch_ransomlook_browse_active(timeout: int = 30) -> List[Dict[str, Any]]:
 
 _VECERT_CARD_START_RE = re.compile(r'<div[^>]*\bclass="[^"]*\bcyber-card\b[^"]*"', re.S)
 _VECERT_PAGE_IND_RE = re.compile(r'PAGE\s*(\d+)\s*/\s*(\d+)', re.I)
+_VECERT_LIMITED_REPORTS_RE = re.compile(r'limitedReports\s*[:=]\s*')
+_VECERT_LIMITED_REPORT_OBJ_RE = re.compile(
+    r'\{[^{}]*?"id"\s*:\s*(\d+)[^{}]*?"photo"\s*:\s*"([^"]*)"[^{}]*?\}', re.S,
+)
 
 
 def _vecert_tag_text(class_name: str, block: str) -> Optional[str]:
@@ -1478,6 +1482,69 @@ def _vecert_extract_cases(html_text: str) -> List[Dict[str, Any]]:
     return cases
 
 
+def _vecert_extract_limited_report_photos(html_text: str) -> Dict[str, str]:
+    """
+    Alongside the .cyber-card markup, the page embeds a `limitedReports`
+    JSON array elsewhere (e.g. inside a <script> block) with one entry per
+    case, keyed by the same numeric "id" as "CASE #<id>" in the card, holding
+    a base64 data-URI preview photo under "photo". Returns {case_id: photo}.
+    Pure text scan, no execution of any embedded script.
+    """
+    photos: Dict[str, str] = {}
+    marker = _VECERT_LIMITED_REPORTS_RE.search(html_text)
+    if not marker:
+        return photos
+    start = html_text.find('[', marker.end())
+    if start == -1:
+        return photos
+
+    # Bracket/brace-aware scan for the matching ']', skipping over quoted
+    # strings (the base64 photo data lives inside one such string) so a stray
+    # '[' / ']' / '{' / '}' character never appears unescaped there anyway,
+    # but this keeps the scan correct regardless.
+    depth = 0
+    in_string = False
+    escape = False
+    end = None
+    for i in range(start, len(html_text)):
+        ch = html_text[i]
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == '\\':
+                escape = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in '[{':
+            depth += 1
+        elif ch in ']}':
+            depth -= 1
+            if depth == 0:
+                end = i + 1
+                break
+    if end is None:
+        return photos
+
+    raw = html_text[start:end]
+    try:
+        reports = json.loads(raw)
+        for item in reports:
+            if isinstance(item, dict) and "id" in item and item.get("photo"):
+                photos[str(item["id"])] = item["photo"]
+        return photos
+    except Exception:
+        pass
+
+    # Fallback (e.g. trailing commas or other non-strict-JSON quirks):
+    # pull id/photo pairs straight out of each {...} object with a regex.
+    for obj_match in _VECERT_LIMITED_REPORT_OBJ_RE.finditer(raw):
+        photos[obj_match.group(1)] = obj_match.group(2)
+    return photos
+
+
 def parse_vecert_html(html_text: str) -> Tuple[List[Dict[str, Any]], int]:
     """
     Parses an HTML page the user uploaded (retrieved themselves from their
@@ -1491,11 +1558,14 @@ def parse_vecert_html(html_text: str) -> Tuple[List[Dict[str, Any]], int]:
     if page_match:
         total_pages = int(page_match.group(2))
 
+    photos = _vecert_extract_limited_report_photos(html_text)
+
     seen_ids: set = set()
     cases: List[Dict[str, Any]] = []
     for c in _vecert_extract_cases(html_text):
         if c["case_id"] not in seen_ids:
             seen_ids.add(c["case_id"])
+            c["photo"] = photos.get(c["case_id"])
             cases.append(c)
 
     return cases, total_pages

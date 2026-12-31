@@ -16893,15 +16893,26 @@ window.addEventListener('hashchange', () => {
     }
     resultsList.innerHTML = `<div class="row g-3">` + cases.map(c => {
       const title = escapeHtml(c.title || c.case_id || 'Untitled case');
+      // c.photo is a full "data:image/...;base64,..." URI parsed straight out of the
+      // page's embedded limitedReports JSON - safe to drop into a src attribute as-is
+      // (base64 data URIs never contain a literal double quote).
+      const photoImg = c.photo
+        ? `<img src="${c.photo}" alt="" style="width:48px; height:48px; object-fit:cover; border-radius:4px; flex-shrink:0;" onerror="this.style.display='none';" />`
+        : '';
       return `<div class="col-md-6 col-lg-4" style="margin-bottom:12px;">
         <div style="border:1px solid #1f2937; border-radius:8px; padding:12px; height:100%;">
           <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px; flex-wrap:wrap; gap:4px;">
             <span>${vecertSourceBadge(c.source_type)}</span>
             <span class="muted" style="font-size:12px;">CASE #${escapeHtml(c.case_id || '—')}</span>
           </div>
-          <div style="font-weight:600; margin-bottom:4px;">${title}</div>
-          <div class="muted" style="font-size:12px; margin-bottom:8px;">${escapeHtml(c.sector || '')}</div>
-          <div style="font-size:13px; margin-bottom:4px;"><strong>Threat actor:</strong> ${escapeHtml(c.actor || '—')}</div>
+          <div style="display:flex; gap:10px; align-items:flex-start; margin-bottom:4px;">
+            ${photoImg}
+            <div>
+              <div style="font-weight:600;">${title}</div>
+              <div class="muted" style="font-size:12px;">${escapeHtml(c.sector || '')}</div>
+            </div>
+          </div>
+          <div style="font-size:13px; margin-bottom:4px; margin-top:8px;"><strong>Threat actor:</strong> ${escapeHtml(c.actor || '—')}</div>
           <div style="font-size:13px; margin-bottom:4px;">${vecertStars(c.stars)} ${c.publications != null ? escapeHtml(String(c.publications)) + ' publication(s)' : ''}</div>
           <div style="font-size:13px; margin-bottom:4px;"><strong>Date:</strong> ${escapeHtml(c.date || '—')}</div>
           <div style="font-size:13px; margin-bottom:10px;"><strong>Country victim:</strong> ${escapeHtml(c.country || '—')}</div>

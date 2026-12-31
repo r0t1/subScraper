@@ -1,0 +1,134 @@
+diff --git a/custom_checks.py b/custom_checks.py
+index 92011c4..9ed2fe8 100644
+--- a/custom_checks.py
++++ b/custom_checks.py
+@@ -1436,6 +1436,10 @@ def fetch_ransomlook_browse_active(timeout: int = 30) -> List[Dict[str, Any]]:
+ 
+ _VECERT_CARD_START_RE = re.compile(r'<div[^>]*\bclass="[^"]*\bcyber-card\b[^"]*"', re.S)
+ _VECERT_PAGE_IND_RE = re.compile(r'PAGE\s*(\d+)\s*/\s*(\d+)', re.I)
++_VECERT_LIMITED_REPORTS_RE = re.compile(r'limitedReports\s*[:=]\s*')
++_VECERT_LIMITED_REPORT_OBJ_RE = re.compile(
++    r'\{[^{}]*?"id"\s*:\s*(\d+)[^{}]*?"photo"\s*:\s*"([^"]*)"[^{}]*?\}', re.S,
++)
+ 
+ 
+ def _vecert_tag_text(class_name: str, block: str) -> Optional[str]:
+@@ -1478,6 +1482,69 @@ def _vecert_extract_cases(html_text: str) -> List[Dict[str, Any]]:
+     return cases
+ 
+ 
++def _vecert_extract_limited_report_photos(html_text: str) -> Dict[str, str]:
++    """
++    Alongside the .cyber-card markup, the page embeds a `limitedReports`
++    JSON array elsewhere (e.g. inside a <script> block) with one entry per
++    case, keyed by the same numeric "id" as "CASE #<id>" in the card, holding
++    a base64 data-URI preview photo under "photo". Returns {case_id: photo}.
++    Pure text scan, no execution of any embedded script.
++    """
++    photos: Dict[str, str] = {}
++    marker = _VECERT_LIMITED_REPORTS_RE.search(html_text)
++    if not marker:
++        return photos
++    start = html_text.find('[', marker.end())
++    if start == -1:
++        return photos
++
++    # Bracket/brace-aware scan for the matching ']', skipping over quoted
++    # strings (the base64 photo data lives inside one such string) so a stray
++    # '[' / ']' / '{' / '}' character never appears unescaped there anyway,
++    # but this keeps the scan correct regardless.
++    depth = 0
++    in_string = False
++    escape = False
++    end = None
++    for i in range(start, len(html_text)):
++        ch = html_text[i]
++        if in_string:
++            if escape:
++                escape = False
++            elif ch == '\\':
++                escape = True
++            elif ch == '"':
++                in_string = False
++            continue
++        if ch == '"':
++            in_string = True
++        elif ch in '[{':
++            depth += 1
++        elif ch in ']}':
++            depth -= 1
++            if depth == 0:
++                end = i + 1
++                break
++    if end is None:
++        return photos
++
++    raw = html_text[start:end]
++    try:
++        reports = json.loads(raw)
++        for item in reports:
++            if isinstance(item, dict) and "id" in item and item.get("photo"):
++                photos[str(item["id"])] = item["photo"]
++        return photos
++    except Exception:
++        pass
++
++    # Fallback (e.g. trailing commas or other non-strict-JSON quirks):
++    # pull id/photo pairs straight out of each {...} object with a regex.
++    for obj_match in _VECERT_LIMITED_REPORT_OBJ_RE.finditer(raw):
++        photos[obj_match.group(1)] = obj_match.group(2)
++    return photos
++
++
+ def parse_vecert_html(html_text: str) -> Tuple[List[Dict[str, Any]], int]:
+     """
+     Parses an HTML page the user uploaded (retrieved themselves from their
+@@ -1491,11 +1558,14 @@ def parse_vecert_html(html_text: str) -> Tuple[List[Dict[str, Any]], int]:
+     if page_match:
+         total_pages = int(page_match.group(2))
+ 
++    photos = _vecert_extract_limited_report_photos(html_text)
++
+     seen_ids: set = set()
+     cases: List[Dict[str, Any]] = []
+     for c in _vecert_extract_cases(html_text):
+         if c["case_id"] not in seen_ids:
+             seen_ids.add(c["case_id"])
++            c["photo"] = photos.get(c["case_id"])
+             cases.append(c)
+ 
+     return cases, total_pages
+diff --git a/main.py b/main.py
+index 5dd2cff..ada040a 100644
+--- a/main.py
++++ b/main.py
+@@ -16893,15 +16893,26 @@ window.addEventListener('hashchange', () => {
+     }
+     resultsList.innerHTML = `<div class="row g-3">` + cases.map(c => {
+       const title = escapeHtml(c.title || c.case_id || 'Untitled case');
++      // c.photo is a full "data:image/...;base64,..." URI parsed straight out of the
++      // page's embedded limitedReports JSON - safe to drop into a src attribute as-is
++      // (base64 data URIs never contain a literal double quote).
++      const photoImg = c.photo
++        ? `<img src="${c.photo}" alt="" style="width:48px; height:48px; object-fit:cover; border-radius:4px; flex-shrink:0;" onerror="this.style.display='none';" />`
++        : '';
+       return `<div class="col-md-6 col-lg-4" style="margin-bottom:12px;">
+         <div style="border:1px solid #1f2937; border-radius:8px; padding:12px; height:100%;">
+           <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px; flex-wrap:wrap; gap:4px;">
+             <span>${vecertSourceBadge(c.source_type)}</span>
+             <span class="muted" style="font-size:12px;">CASE #${escapeHtml(c.case_id || '—')}</span>
+           </div>
+-          <div style="font-weight:600; margin-bottom:4px;">${title}</div>
+-          <div class="muted" style="font-size:12px; margin-bottom:8px;">${escapeHtml(c.sector || '')}</div>
+-          <div style="font-size:13px; margin-bottom:4px;"><strong>Threat actor:</strong> ${escapeHtml(c.actor || '—')}</div>
++          <div style="display:flex; gap:10px; align-items:flex-start; margin-bottom:4px;">
++            ${photoImg}
++            <div>
++              <div style="font-weight:600;">${title}</div>
++              <div class="muted" style="font-size:12px;">${escapeHtml(c.sector || '')}</div>
++            </div>
++          </div>
++          <div style="font-size:13px; margin-bottom:4px; margin-top:8px;"><strong>Threat actor:</strong> ${escapeHtml(c.actor || '—')}</div>
+           <div style="font-size:13px; margin-bottom:4px;">${vecertStars(c.stars)} ${c.publications != null ? escapeHtml(String(c.publications)) + ' publication(s)' : ''}</div>
+           <div style="font-size:13px; margin-bottom:4px;"><strong>Date:</strong> ${escapeHtml(c.date || '—')}</div>
+           <div style="font-size:13px; margin-bottom:10px;"><strong>Country victim:</strong> ${escapeHtml(c.country || '—')}</div>
