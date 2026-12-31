@@ -1426,32 +1426,16 @@ def fetch_ransomlook_browse_active(timeout: int = 30) -> List[Dict[str, Any]]:
 # VECERT Threat Intel (analyzer.vecert.io) - Forums search
 # ---------------------------------------------------------------------------
 #
-# Unlike the two sources above, analyzer.vecert.io sits behind a Cloudflare
-# bot-check. A plain server-side request can't pass that check on its own -
-# it needs a cf_clearance cookie that was already granted to a real browser
-# session. The user captures that cookie from their own browser (it's
-# obtained automatically there, not via any CAPTCHA-solving) and pastes it
-# into Settings, the same way an API key would be configured. This function
-# replays it like a normal session cookie; it makes no attempt to solve or
-# work around the Cloudflare check itself, and clearly reports when the
-# cookie has expired (the site then serves its challenge page instead of
-# results) rather than silently retrying or trying to defeat it.
+# The user has a paid VECERT API plan and retrieves HTML results from it
+# themselves (outside this app); this module just parses whatever HTML they
+# upload and extracts the case cards from it. No fetching, cookies or
+# credentials of any kind are handled here - it's a pure parser.
 #
-# The site's own search form (confirmed via live inspection) POSTs to
-# /forums with fields: search, date_from, date_to, country, author, and -
-# for page 2+ - a "page" field (the value is on the "NEXT >" submit button
-# itself: <button name="page" value="N">). Results are plain server-rendered
-# HTML, one <div class="cyber-card"> per case, always capped at a handful of
-# pages (a teaser of the full paid report) - so fetching every page is cheap.
+# One <div class="cyber-card"> per case, same markup as the site's own
+# /forums results page (confirmed via live inspection earlier).
 
-_VECERT_BASE_URL = "https://analyzer.vecert.io"
-_VECERT_CHALLENGE_MARKERS = (
-    "Performing security verification",
-    "Just a moment",
-)
 _VECERT_CARD_START_RE = re.compile(r'<div[^>]*\bclass="[^"]*\bcyber-card\b[^"]*"', re.S)
 _VECERT_PAGE_IND_RE = re.compile(r'PAGE\s*(\d+)\s*/\s*(\d+)', re.I)
-_VECERT_DEFAULT_UA = "Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0"
 
 
 def _vecert_tag_text(class_name: str, block: str) -> Optional[str]:
@@ -1494,83 +1478,24 @@ def _vecert_extract_cases(html_text: str) -> List[Dict[str, Any]]:
     return cases
 
 
-def fetch_vecert_forums(
-    cfg: Dict[str, Any],
-    search: str = "",
-    date_from: str = "",
-    date_to: str = "",
-    country: str = "",
-    author: str = "",
-    max_pages: int = 5,
-    timeout: int = 20,
-) -> Tuple[List[Dict[str, Any]], int, int]:
+def parse_vecert_html(html_text: str) -> Tuple[List[Dict[str, Any]], int]:
     """
-    POSTs analyzer.vecert.io/forums with the given filters (mirroring the
-    site's own search form) and returns (cases, pages_fetched, total_pages).
-
-    Requires a cf_clearance cookie captured from the user's own, already
-    Cloudflare-verified browser session (see module docstring above).
-    Raises RuntimeError with a clear, actionable message if that cookie is
-    missing or has expired.
+    Parses an HTML page the user uploaded (retrieved themselves from their
+    paid VECERT API) and extracts the case cards from it. Pure parsing, no
+    network access - returns (cases, total_pages) where total_pages is the
+    "PAGE x / y" indicator if present in the markup (1 if not found, e.g.
+    when the uploaded file is an API fragment with no pagination chrome).
     """
-    cf_clearance = (cfg.get("vecert_cf_clearance") or "").strip()
-    if not cf_clearance:
-        raise RuntimeError(
-            "No cf_clearance cookie configured - add one under "
-            "Settings > VECERT Threat Intel."
-        )
-    user_agent = (cfg.get("vecert_user_agent") or "").strip() or _VECERT_DEFAULT_UA
-
-    url = f"{_VECERT_BASE_URL}/forums"
-    all_cases: List[Dict[str, Any]] = []
-    seen_ids: set = set()
-    pages_fetched = 0
     total_pages = 1
+    page_match = _VECERT_PAGE_IND_RE.search(html_text)
+    if page_match:
+        total_pages = int(page_match.group(2))
 
-    for page in range(1, max_pages + 1):
-        form = {
-            "search": search or "", "date_from": date_from or "", "date_to": date_to or "",
-            "country": country or "", "author": author or "",
-        }
-        if page > 1:
-            form["page"] = str(page)
-        body = urlencode(form).encode("utf-8")
-        headers = {
-            "User-Agent": user_agent,
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            "Accept-Language": "en-US,en;q=0.5",
-            "Content-Type": "application/x-www-form-urlencoded",
-            "Origin": _VECERT_BASE_URL,
-            "Referer": url,
-            "Cookie": f"cf_clearance={cf_clearance}",
-        }
-        req = Request(url, data=body, headers=headers, method="POST")
-        with urlopen(req, timeout=timeout) as resp:
-            data = resp.read()
-        try:
-            html_text = data.decode("utf-8")
-        except UnicodeDecodeError:
-            html_text = data.decode("latin-1", errors="ignore")
+    seen_ids: set = set()
+    cases: List[Dict[str, Any]] = []
+    for c in _vecert_extract_cases(html_text):
+        if c["case_id"] not in seen_ids:
+            seen_ids.add(c["case_id"])
+            cases.append(c)
 
-        if any(marker in html_text for marker in _VECERT_CHALLENGE_MARKERS):
-            raise RuntimeError(
-                "analyzer.vecert.io served its Cloudflare challenge page instead "
-                "of results - the cf_clearance cookie has likely expired. "
-                "Re-capture it from your browser and update it under "
-                "Settings > VECERT Threat Intel."
-            )
-
-        pages_fetched = page
-        page_match = _VECERT_PAGE_IND_RE.search(html_text)
-        if page_match:
-            total_pages = int(page_match.group(2))
-
-        for c in _vecert_extract_cases(html_text):
-            if c["case_id"] not in seen_ids:
-                seen_ids.add(c["case_id"])
-                all_cases.append(c)
-
-        if page >= total_pages:
-            break
-
-    return all_cases, pages_fetched, total_pages
+    return cases, total_pages
