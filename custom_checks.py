@@ -1569,3 +1569,77 @@ def parse_vecert_html(html_text: str) -> Tuple[List[Dict[str, Any]], int]:
             cases.append(c)
 
     return cases, total_pages
+
+
+_TELEGRAM_API_BASE = "https://api.telegram.org"
+
+
+def format_vecert_telegram_message(case: Dict[str, Any]) -> str:
+    """
+    Formats one parsed VECERT case (see parse_vecert_html) as an HTML-formatted
+    Telegram message body (for send_telegram_message's parse_mode="HTML").
+    """
+    def esc(value: Optional[Any]) -> str:
+        return html.escape(str(value)) if value not in (None, "") else "—"
+
+    lines = [
+        f"\U0001F6A8 <b>New VECERT case #{esc(case.get('case_id'))}</b>",
+        f"<b>{esc(case.get('title') or case.get('case_id'))}</b>",
+    ]
+    if case.get("sector"):
+        lines.append(esc(case.get("sector")))
+    lines.append(f"Threat actor: {esc(case.get('actor'))}")
+    lines.append(f"Date: {esc(case.get('date'))}")
+    lines.append(f"Country victim: {esc(case.get('country'))}")
+    return "\n".join(lines)
+
+
+def send_telegram_message(bot_token: str, chat_id: str, text: str, timeout: int = 15) -> Tuple[bool, str]:
+    """
+    Sends a message via the Telegram Bot API
+    (https://core.telegram.org/bots/api#sendmessage). Returns (success,
+    error_message) - error_message is "" on success. The bot token and chat
+    id are whatever the user configured in Settings (their own bot, created
+    via @BotFather, talking to a chat/channel they control) - this function
+    just replays them verbatim against Telegram's own API, same posture as
+    the VirusTotal/ViewDNS API key handling elsewhere in this app.
+    """
+    bot_token = (bot_token or "").strip()
+    chat_id = (chat_id or "").strip()
+    if not bot_token or not chat_id:
+        return False, "Telegram bot token or chat ID not configured."
+
+    url = f"{_TELEGRAM_API_BASE}/bot{bot_token}/sendMessage"
+    body = json.dumps({
+        "chat_id": chat_id,
+        "text": text,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True,
+    }).encode("utf-8")
+    req = Request(url, data=body, headers={
+        "Content-Type": "application/json",
+        "User-Agent": "ReconCommandCenter/1.0",
+    }, method="POST")
+
+    try:
+        with urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+    except HTTPError as exc:
+        try:
+            body_text = exc.read().decode("utf-8", errors="replace").strip()
+        except Exception:
+            body_text = ""
+        detail = f": {body_text}" if body_text else "."
+        return False, f"Telegram API returned HTTP {exc.code}{detail}"
+    except URLError as exc:
+        return False, f"Could not reach Telegram API: {exc.reason}."
+    except Exception as exc:
+        return False, f"Telegram request failed: {exc}."
+
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        return False, f"Telegram returned an unexpected (non-JSON) response: {raw[:200]!r}"
+    if not data.get("ok"):
+        return False, f"Telegram API error: {data.get('description') or data}"
+    return True, ""

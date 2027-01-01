@@ -72,6 +72,10 @@ ACTIVE_JOBS_FILE = DATA_DIR / "active_jobs.json"
 # Drop a saved VECERT "Forums" results HTML page here (overwrite whenever you have a new export) -
 # the Threat Intel (VECERT) view re-reads and re-parses this file from disk every time it's opened/refreshed.
 VECERT_HTML_FILE = DATA_DIR / "vecert_forums.html"
+# Background Telegram-notification worker state (see vecert_telegram_worker_loop below):
+# which case ids have already been notified about, and a small status snapshot for the UI.
+VECERT_SEEN_IDS_FILE = DATA_DIR / "vecert_seen_case_ids.json"
+VECERT_TELEGRAM_STATE_FILE = DATA_DIR / "vecert_telegram_state.json"
 
 # Nuclei templates shipped with this repo: CVEs that have no template in the
 # official projectdiscovery/nuclei-templates repo. Run alongside the defaults.
@@ -1912,6 +1916,10 @@ def default_config() -> Dict[str, Any]:
         "cleanup_interval": 3600,
         "screenshots_per_page": 20,
         "setup_completed": False,
+        "vecert_telegram_enabled": False,
+        "vecert_telegram_bot_token": "",
+        "vecert_telegram_chat_id": "",
+        "vecert_telegram_poll_interval": 300,
     }
 
 
@@ -2277,6 +2285,144 @@ def start_monitor_worker() -> None:
     thread.start()
     with MONITOR_LOCK:
         MONITOR_THREAD = thread
+
+
+# ================== VECERT TELEGRAM NOTIFICATIONS ==================
+# Background worker: on a timer, re-reads/re-parses VECERT_HTML_FILE (same
+# parse_vecert_html used by the Threat Intel (VECERT) page) and sends a
+# Telegram message for every case id not seen on a previous check. Purely
+# local file reads + one outbound call per new case to Telegram's own API -
+# no scraping, no credentials besides the user's own bot token/chat id.
+
+VECERT_TELEGRAM_LOCK = threading.Lock()
+VECERT_TELEGRAM_THREAD: Optional[threading.Thread] = None
+
+
+def load_vecert_seen_ids() -> set:
+    try:
+        if VECERT_SEEN_IDS_FILE.exists():
+            with open(VECERT_SEEN_IDS_FILE, "r", encoding="utf-8") as f:
+                return set(json.load(f))
+    except Exception as exc:
+        log(f"Failed to load VECERT seen-case-ids: {exc}")
+    return set()
+
+
+def save_vecert_seen_ids(ids: set) -> None:
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        with open(VECERT_SEEN_IDS_FILE, "w", encoding="utf-8") as f:
+            json.dump(sorted(ids), f)
+    except Exception as exc:
+        log(f"Failed to save VECERT seen-case-ids: {exc}")
+
+
+def load_vecert_telegram_state() -> Dict[str, Any]:
+    try:
+        if VECERT_TELEGRAM_STATE_FILE.exists():
+            with open(VECERT_TELEGRAM_STATE_FILE, "r", encoding="utf-8") as f:
+                return json.load(f)
+    except Exception as exc:
+        log(f"Failed to load VECERT Telegram state: {exc}")
+    return {}
+
+
+def save_vecert_telegram_state(**fields: Any) -> None:
+    state = load_vecert_telegram_state()
+    state.update(fields)
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        with open(VECERT_TELEGRAM_STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump(state, f)
+    except Exception as exc:
+        log(f"Failed to save VECERT Telegram state: {exc}")
+
+
+def vecert_telegram_check_once() -> None:
+    cfg = get_config()
+    if not cfg.get("vecert_telegram_enabled"):
+        return
+    bot_token = cfg.get("vecert_telegram_bot_token") or ""
+    chat_id = cfg.get("vecert_telegram_chat_id") or ""
+    if not bot_token or not chat_id:
+        return
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    if not VECERT_HTML_FILE.exists():
+        save_vecert_telegram_state(last_check_at=now_iso,
+                                    last_error=f"{VECERT_HTML_FILE} not found.")
+        return
+
+    try:
+        html_text = VECERT_HTML_FILE.read_text(encoding="utf-8", errors="replace")
+        cases, _total_pages = custom_checks.parse_vecert_html(html_text)
+    except Exception as exc:
+        save_vecert_telegram_state(last_check_at=now_iso, last_error=f"Parsing failed: {exc}")
+        log(f"VECERT Telegram check: failed to parse {VECERT_HTML_FILE}: {exc}")
+        return
+
+    had_baseline = VECERT_SEEN_IDS_FILE.exists()
+    seen_ids = load_vecert_seen_ids()
+    current_ids = {c["case_id"] for c in cases}
+
+    if not had_baseline:
+        # First run ever: don't fire a notification burst for every case
+        # already sitting in the file - just record today's cases as the
+        # starting baseline, and notify only about what shows up after this.
+        save_vecert_seen_ids(current_ids)
+        save_vecert_telegram_state(last_check_at=now_iso, last_error=None,
+                                    last_notified=0, seen_count=len(current_ids))
+        log(f"VECERT Telegram check: first run, baselined {len(current_ids)} existing case(s), no notifications sent.")
+        return
+
+    new_cases = [c for c in cases if c["case_id"] not in seen_ids]
+    if not new_cases:
+        save_vecert_telegram_state(last_check_at=now_iso, last_error=None,
+                                    last_notified=0, seen_count=len(current_ids))
+        return
+
+    notified_ids = set(seen_ids)
+    sent = 0
+    last_error = None
+    for c in new_cases:
+        text = custom_checks.format_vecert_telegram_message(c)
+        ok, err = custom_checks.send_telegram_message(bot_token, chat_id, text)
+        if ok:
+            notified_ids.add(c["case_id"])
+            sent += 1
+        else:
+            last_error = err
+            log(f"VECERT Telegram notify failed for case #{c['case_id']}: {err}")
+            # Leave this one out of notified_ids so it's retried next poll.
+
+    save_vecert_seen_ids(notified_ids)
+    save_vecert_telegram_state(last_check_at=now_iso, last_error=last_error,
+                                last_notified=sent, seen_count=len(current_ids))
+    log(f"VECERT Telegram check: notified {sent}/{len(new_cases)} new case(s).")
+
+
+def vecert_telegram_worker_loop() -> None:
+    while True:
+        cfg = get_config()
+        interval = max(60, int(cfg.get("vecert_telegram_poll_interval") or 300))
+        try:
+            vecert_telegram_check_once()
+        except Exception as exc:
+            log(f"VECERT Telegram worker error: {exc}")
+        time.sleep(interval)
+
+
+def start_vecert_telegram_worker() -> None:
+    global VECERT_TELEGRAM_THREAD
+    with VECERT_TELEGRAM_LOCK:
+        already_running = VECERT_TELEGRAM_THREAD and VECERT_TELEGRAM_THREAD.is_alive()
+    if already_running:
+        return
+    thread = threading.Thread(target=vecert_telegram_worker_loop, name="vecert-telegram", daemon=True)
+    thread.start()
+    with VECERT_TELEGRAM_LOCK:
+        VECERT_TELEGRAM_THREAD = thread
+# ================== END VECERT TELEGRAM NOTIFICATIONS ==================
 
 
 # ================== SYSTEM RESOURCE MONITORING ==================
@@ -3577,6 +3723,33 @@ def update_config_settings(values: Dict[str, Any]) -> Tuple[bool, str, Dict[str,
         new_vt_key = str(values.get("virustotal_api_key") or "").strip()
         if cfg.get("virustotal_api_key", "") != new_vt_key:
             cfg["virustotal_api_key"] = new_vt_key
+            changed = True
+
+    if "vecert_telegram_enabled" in values:
+        new_enabled = bool_from_value(values.get("vecert_telegram_enabled"))
+        if cfg.get("vecert_telegram_enabled", False) != new_enabled:
+            cfg["vecert_telegram_enabled"] = new_enabled
+            changed = True
+
+    if "vecert_telegram_bot_token" in values:
+        new_token = str(values.get("vecert_telegram_bot_token") or "").strip()
+        if cfg.get("vecert_telegram_bot_token", "") != new_token:
+            cfg["vecert_telegram_bot_token"] = new_token
+            changed = True
+
+    if "vecert_telegram_chat_id" in values:
+        new_chat_id = str(values.get("vecert_telegram_chat_id") or "").strip()
+        if cfg.get("vecert_telegram_chat_id", "") != new_chat_id:
+            cfg["vecert_telegram_chat_id"] = new_chat_id
+            changed = True
+
+    if "vecert_telegram_poll_interval" in values:
+        try:
+            new_poll_interval = max(60, int(values.get("vecert_telegram_poll_interval")))
+        except (TypeError, ValueError):
+            return False, "Telegram poll interval must be an integer >= 60 (seconds).", cfg
+        if cfg.get("vecert_telegram_poll_interval") != new_poll_interval:
+            cfg["vecert_telegram_poll_interval"] = new_poll_interval
             changed = True
 
     if "default_interval" in values:
@@ -10703,6 +10876,39 @@ button:hover { background:#1d4ed8; }
           <div id="vecert-status-line" class="muted" style="margin-bottom: 12px;"></div>
           <div id="vecert-results-list"><p class="muted">Loading…</p></div>
         </div>
+
+        <div class="card" style="margin-top: 20px;">
+          <h3 style="margin: 0 0 8px;">Telegram notifications</h3>
+          <p class="muted" style="margin-top: 0;">
+            Runs in the background and checks <code>recon_data/vecert_forums.html</code> on its own schedule (independent of this page being open), sending a Telegram message for every case id it hasn't notified about before.
+            Create a bot with <a href="https://t.me/BotFather" target="_blank" style="color:#60a5fa;">@BotFather</a> to get a token, then message your bot (or add it to a group/channel) and use a "get updates" helper like <a href="https://t.me/userinfobot" target="_blank" style="color:#60a5fa;">@userinfobot</a> to find the chat id.
+            The very first check only records a baseline (no backlog spam) - notifications start from whatever shows up after that.
+          </p>
+          <div style="display: grid; gap: 12px; max-width: 480px; margin-top: 12px;">
+            <label style="display: flex; align-items: center; gap: 8px;">
+              <input type="checkbox" id="vecert-tg-enabled" />
+              <span>Enable Telegram notifications</span>
+            </label>
+            <label>
+              <span class="muted" style="font-size: 13px;">Bot token:</span>
+              <input type="text" id="vecert-tg-token" placeholder="123456789:AAExampleTokenFromBotFather" style="width: 100%; margin-top: 4px;" />
+            </label>
+            <label>
+              <span class="muted" style="font-size: 13px;">Chat ID:</span>
+              <input type="text" id="vecert-tg-chat-id" placeholder="e.g. 123456789 or -1001234567890" style="width: 100%; margin-top: 4px;" />
+            </label>
+            <label>
+              <span class="muted" style="font-size: 13px;">Poll interval (seconds, minimum 60):</span>
+              <input type="number" id="vecert-tg-interval" min="60" step="30" style="width: 100%; margin-top: 4px;" />
+            </label>
+          </div>
+          <div style="display: flex; gap: 8px; align-items: center; margin-top: 14px; flex-wrap: wrap;">
+            <button class="btn small" id="vecert-tg-save-btn" type="button">Save</button>
+            <button class="btn secondary small" id="vecert-tg-test-btn" type="button">Send test message</button>
+            <span class="muted" id="vecert-tg-status" style="font-size: 13px;"></span>
+          </div>
+        </div>
+
         <div id="vecert-photo-modal" style="display:none; position:fixed; inset:0; background:rgba(0,0,0,0.85); z-index:9999; align-items:center; justify-content:center; cursor:zoom-out;">
           <img id="vecert-photo-modal-img" src="" alt="" style="max-width:90vw; max-height:90vh; border-radius:8px; box-shadow:0 0 40px rgba(0,0,0,0.6);" />
         </div>
@@ -16872,6 +17078,14 @@ window.addEventListener('hashchange', () => {
   const refreshBtn = document.getElementById('vecert-refresh-btn');
   const photoModal = document.getElementById('vecert-photo-modal');
   const photoModalImg = document.getElementById('vecert-photo-modal-img');
+  const tgEnabled = document.getElementById('vecert-tg-enabled');
+  const tgToken = document.getElementById('vecert-tg-token');
+  const tgChatId = document.getElementById('vecert-tg-chat-id');
+  const tgInterval = document.getElementById('vecert-tg-interval');
+  const tgSaveBtn = document.getElementById('vecert-tg-save-btn');
+  const tgTestBtn = document.getElementById('vecert-tg-test-btn');
+  const tgStatus = document.getElementById('vecert-tg-status');
+  let vecertLastTelegramStatus = null; // latest "telegram" block from GET /api/threatintel/vecert
   if (!resultsList) return;
 
   function openVecertPhoto(src) {
@@ -16952,6 +17166,17 @@ window.addEventListener('hashchange', () => {
     }).join('') + `</div>`;
   }
 
+  function renderVecertTelegramStatus() {
+    if (!tgStatus) return;
+    const t = vecertLastTelegramStatus || {};
+    const bits = [];
+    if (t.last_check_at) bits.push(`Last check: ${new Date(t.last_check_at).toLocaleString()}`);
+    if (t.seen_count != null) bits.push(`${t.seen_count} case(s) tracked`);
+    if (t.last_notified) bits.push(`${t.last_notified} new notification(s) last check`);
+    if (t.last_error) bits.push(`Error: ${escapeHtml(t.last_error)}`);
+    tgStatus.textContent = bits.join(' · ') || 'No check run yet (enable and save to start).';
+  }
+
   // Re-reads recon_data/vecert_forums.html from disk and parses it fresh every call
   async function load() {
     if (meta) meta.textContent = 'Reading & parsing…';
@@ -16964,10 +17189,65 @@ window.addEventListener('hashchange', () => {
       if (data.parsed_at) bits.push(`Parsed: ${new Date(data.parsed_at).toLocaleString()}`);
       if (data.parse_error) bits.push(`Error: ${data.parse_error}`);
       if (meta) meta.textContent = bits.join(' · ') || 'No file parsed yet.';
+      vecertLastTelegramStatus = data.telegram || null;
+      renderVecertTelegramStatus();
     } catch (err) {
       if (meta) meta.textContent = 'Could not load results.';
     }
   }
+
+  // Telegram settings live in the main app config (same /api/settings used by
+  // the Settings page) - load the relevant keys into this card's fields.
+  async function loadTelegramSettings() {
+    try {
+      const resp = await fetch('/api/settings');
+      const data = await resp.json();
+      const cfg = (data && data.config) || {};
+      if (tgEnabled) tgEnabled.checked = !!cfg.vecert_telegram_enabled;
+      if (tgToken) tgToken.value = cfg.vecert_telegram_bot_token || '';
+      if (tgChatId) tgChatId.value = cfg.vecert_telegram_chat_id || '';
+      if (tgInterval) tgInterval.value = cfg.vecert_telegram_poll_interval || 300;
+    } catch (err) {
+      if (tgStatus) tgStatus.textContent = 'Could not load Telegram settings.';
+    }
+  }
+
+  async function saveTelegramSettings() {
+    if (tgStatus) tgStatus.textContent = 'Saving…';
+    try {
+      const resp = await fetch('/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          vecert_telegram_enabled: tgEnabled ? tgEnabled.checked : false,
+          vecert_telegram_bot_token: tgToken ? tgToken.value : '',
+          vecert_telegram_chat_id: tgChatId ? tgChatId.value : '',
+          vecert_telegram_poll_interval: tgInterval ? tgInterval.value : 300,
+        }),
+      });
+      const data = await resp.json();
+      if (tgStatus) tgStatus.textContent = data.success ? 'Saved.' : `Error: ${data.message}`;
+    } catch (err) {
+      if (tgStatus) tgStatus.textContent = 'Save failed.';
+    }
+  }
+
+  async function testTelegram() {
+    if (tgStatus) tgStatus.textContent = 'Sending test message…';
+    if (tgTestBtn) tgTestBtn.disabled = true;
+    try {
+      const resp = await fetch('/api/threatintel/vecert/telegram-test', { method: 'POST' });
+      const data = await resp.json();
+      if (tgStatus) tgStatus.textContent = data.success ? 'Test message sent - check Telegram.' : `Error: ${data.message}`;
+    } catch (err) {
+      if (tgStatus) tgStatus.textContent = 'Test message failed.';
+    } finally {
+      if (tgTestBtn) tgTestBtn.disabled = false;
+    }
+  }
+
+  if (tgSaveBtn) tgSaveBtn.addEventListener('click', saveTelegramSettings);
+  if (tgTestBtn) tgTestBtn.addEventListener('click', testTelegram);
 
   if (refreshBtn) {
     refreshBtn.addEventListener('click', () => {
@@ -16979,11 +17259,13 @@ window.addEventListener('hashchange', () => {
   // Expose function so setView() can trigger it
   window.loadThreatIntelView = function () {
     load();
+    loadTelegramSettings();
   };
 
   // Also load immediately if hash is already #threatintel on page load
   if (getCurrentView() === 'threatintel') {
     load();
+    loadTelegramSettings();
   }
 })();
 // ================== END THREAT INTEL (VECERT) ==================
@@ -21551,6 +21833,7 @@ form.addEventListener('submit', async (e) => {
                 "source_filename": VECERT_HTML_FILE.name if VECERT_HTML_FILE.exists() else None,
                 "parsed_at": parsed_at,
                 "parse_error": parse_error,
+                "telegram": load_vecert_telegram_state(),
             })
             return
         if self.path == "/api/workers":
@@ -22114,6 +22397,7 @@ form.addEventListener('submit', async (e) => {
             "/api/customtools/ip-history",
             "/api/customtools/subdomains",
             "/api/customtools/virustotal",
+            "/api/threatintel/vecert/telegram-test",
         }
         if self.path not in allowed:
             self.send_error(HTTPStatus.NOT_FOUND, "Not Found")
@@ -22425,6 +22709,20 @@ form.addEventListener('submit', async (e) => {
 
             threading.Thread(target=_virustotal_async, name="virustotal-domain-check", daemon=True).start()
             self._send_json({"success": True, "message": f"VirusTotal check started for {domain}. This can take a couple of minutes due to free-tier rate limits - refresh later."})
+            return
+
+        if self.path == "/api/threatintel/vecert/telegram-test":
+            # Sends one test message using the currently-saved bot token/chat
+            # id, without touching the new-case baseline - just to confirm
+            # the Telegram setup works before relying on the background poll.
+            cfg = get_config()
+            bot_token = cfg.get("vecert_telegram_bot_token") or ""
+            chat_id = cfg.get("vecert_telegram_chat_id") or ""
+            ok, err = custom_checks.send_telegram_message(
+                bot_token, chat_id,
+                "\u2705 subScraper VECERT Threat Intel: test message. If you can see this, notifications are set up correctly.",
+            )
+            self._send_json({"success": ok, "message": "Test message sent." if ok else err})
             return
 
         if self.path == "/api/monitors":
@@ -22778,6 +23076,7 @@ def run_server(host: str, port: int, interval: int, use_https: bool = False, cer
     start_monitor_worker()
     start_system_resource_worker()  # Start system resource monitoring
     start_session_cleanup_worker()  # Start session cleanup
+    start_vecert_telegram_worker()  # Start VECERT Telegram notifications
 
     # Re-dispatch jobs that were active before the last shutdown, then start the
     # periodic persister so future restarts can resume too.
