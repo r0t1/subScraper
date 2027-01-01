@@ -1,0 +1,57 @@
+diff --git a/main.py b/main.py
+index ada040a..f7ac59a 100644
+--- a/main.py
++++ b/main.py
+@@ -10703,6 +10703,9 @@ button:hover { background:#1d4ed8; }
+           <div id="vecert-status-line" class="muted" style="margin-bottom: 12px;"></div>
+           <div id="vecert-results-list"><p class="muted">Loading…</p></div>
+         </div>
++        <div id="vecert-photo-modal" style="display:none; position:fixed; inset:0; background:rgba(0,0,0,0.85); z-index:9999; align-items:center; justify-content:center; cursor:zoom-out;">
++          <img id="vecert-photo-modal-img" src="" alt="" style="max-width:90vw; max-height:90vh; border-radius:8px; box-shadow:0 0 40px rgba(0,0,0,0.6);" />
++        </div>
+       </div>
+     </section>
+ 
+@@ -16867,8 +16870,33 @@ window.addEventListener('hashchange', () => {
+   const meta = document.getElementById('vecert-meta');
+   const statusLine = document.getElementById('vecert-status-line');
+   const refreshBtn = document.getElementById('vecert-refresh-btn');
++  const photoModal = document.getElementById('vecert-photo-modal');
++  const photoModalImg = document.getElementById('vecert-photo-modal-img');
+   if (!resultsList) return;
+ 
++  function openVecertPhoto(src) {
++    if (!photoModal || !photoModalImg || !src) return;
++    photoModalImg.src = src;
++    photoModal.style.display = 'flex';
++  }
++
++  function closeVecertPhoto() {
++    if (!photoModal) return;
++    photoModal.style.display = 'none';
++    if (photoModalImg) photoModalImg.src = '';
++  }
++
++  // Thumbnails are injected via innerHTML (see renderVecertCases), so use
++  // delegated click handling rather than per-image listeners.
++  resultsList.addEventListener('click', (e) => {
++    const thumb = e.target.closest('.vecert-photo-thumb');
++    if (thumb) openVecertPhoto(thumb.getAttribute('src'));
++  });
++  if (photoModal) photoModal.addEventListener('click', closeVecertPhoto);
++  document.addEventListener('keydown', (e) => {
++    if (e.key === 'Escape') closeVecertPhoto();
++  });
++
+   function vecertSourceBadge(sourceType) {
+     const t = (sourceType || 'evidence').toUpperCase();
+     return `<span class="mailsec-badge" style="background:#dc2626; color:#fff;">EVIDENCE</span> <span class="mailsec-badge" style="background:#334155; color:#e2e8f0;">${escapeHtml(t)}</span>`;
+@@ -16897,7 +16925,7 @@ window.addEventListener('hashchange', () => {
+       // page's embedded limitedReports JSON - safe to drop into a src attribute as-is
+       // (base64 data URIs never contain a literal double quote).
+       const photoImg = c.photo
+-        ? `<img src="${c.photo}" alt="" style="width:48px; height:48px; object-fit:cover; border-radius:4px; flex-shrink:0;" onerror="this.style.display='none';" />`
++        ? `<img src="${c.photo}" alt="" class="vecert-photo-thumb" title="Click to enlarge" style="width:48px; height:48px; object-fit:cover; border-radius:4px; flex-shrink:0; cursor:zoom-in;" onerror="this.style.display='none';" />`
+         : '';
+       return `<div class="col-md-6 col-lg-4" style="margin-bottom:12px;">
+         <div style="border:1px solid #1f2937; border-radius:8px; padding:12px; height:100%;">
